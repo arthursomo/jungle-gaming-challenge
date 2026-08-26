@@ -1,0 +1,111 @@
+name: jungle-gaming-wagering-processor
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_dev_only}
+      POSTGRES_DB: jungle_gaming
+    ports:
+      - '5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U postgres -d jungle_gaming']
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  localstack:
+    image: localstack/localstack:3.8
+    environment:
+      SERVICES: sqs
+      DEFAULT_REGION: us-east-1
+      # awslocal/aws-cli, já embutidos na imagem, usam essas credenciais
+      # fake — o LocalStack não valida contra AWS de verdade.
+      AWS_ACCESS_KEY_ID: localstack
+      AWS_SECRET_ACCESS_KEY: localstack
+    ports:
+      - '4566:4566'
+    volumes:
+      # Scripts em /etc/localstack/init/ready.d rodam automaticamente assim
+      # que o SQS fica pronto — é assim que as filas nascem sem passo manual.
+      - ./docker/localstack/init:/etc/localstack/init/ready.d
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'curl -sf http://localhost:4566/_localstack/health | grep -q "\"sqs\": \"available\""',
+        ]
+      interval: 3s
+      timeout: 3s
+      retries: 30
+
+  # Serviço one-shot: roda as migrations e termina. app/app-2/app-3 só sobem
+  # depois que este sai com código 0 (service_completed_successfully) —
+  # nenhuma réplica tenta servir tráfego contra um schema desatualizado.
+  migrate:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ['bun', 'run', 'scripts/migrate.ts', 'up']
+    environment:
+      MIGRATOR_DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-postgres_dev_only}@postgres:5432/jungle_gaming
+      RUNTIME_DB_PASSWORD: ${RUNTIME_DB_PASSWORD:-runtime_dev_only}
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: 'no'
+
+  # Três réplicas nomeadas, não `docker compose up --scale app=3`. Optamos
+  # por isso de propósito: `--scale` não dá portas de host fixas e previsíveis
+  # (fica dependente de mapeamento dinâmico), o que dificulta os testes de
+  # concorrência (seção 8) que precisam falar deliberadamente com instâncias
+  # distintas por HTTP. Três serviços com portas fixas (3000/3001/3002) são
+  # triviais de endereçar num script de teste, mesmo custando um pouco de
+  # repetição neste arquivo.
+  app: &app
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment: &app-environment
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgres://wagering_runtime:${RUNTIME_DB_PASSWORD:-runtime_dev_only}@postgres:5432/jungle_gaming
+      AWS_REGION: us-east-1
+      AWS_ACCESS_KEY_ID: localstack
+      AWS_SECRET_ACCESS_KEY: localstack
+      AWS_ENDPOINT_URL: http://localstack:4566
+      SQS_WAGER_TRANSACTIONS_QUEUE_URL: http://localstack:4566/000000000000/wager-transactions.fifo
+      SQS_WAGER_TRANSACTIONS_DLQ_URL: http://localstack:4566/000000000000/wager-transactions-dlq.fifo
+      SQS_INTEGRATION_EVENTS_QUEUE_URL: http://localstack:4566/000000000000/integration-events.fifo
+      INSTANCE_ID: app-1
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - '3000:3000'
+
+  app-2:
+    <<: *app
+    environment:
+      <<: *app-environment
+      INSTANCE_ID: app-2
+    ports:
+      - '3001:3000'
+
+  app-3:
+    <<: *app
+    environment:
+      <<: *app-environment
+      INSTANCE_ID: app-3
+    ports:
+      - '3002:3000'
+
+volumes:
+  postgres_data:

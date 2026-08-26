@@ -1,0 +1,538 @@
+# CLAUDE.md — Contexto de continuidade do projeto
+
+> Leia este arquivo por inteiro antes de tocar em qualquer código. Ele existe
+> porque o trabalho começou numa sessão de chat (claude.ai) e está migrando
+> para o Claude Code — o objetivo é continuar com o mesmo padrão de rigor,
+> não uma versão mais rápida e mais solta dele.
+
+## 0. O que é isto e como o dono do projeto quer trabalhar
+
+Isto é um teste técnico de vaga (backend, empresa "Jungle Gaming") com prazo
+de **3 dias corridos**. O enunciado completo, na íntegra, está em
+[`CHALLENGE-README.md`](./CHALLENGE-README.md) — leia-o inteiro antes de
+tomar qualquer decisão de design; este `CLAUDE.md` resume e cita partes dele,
+mas não o substitui.
+
+O candidato (dono do projeto) vai **defender este código numa entrevista
+técnica**. Isso muda como o trabalho deve ser feito:
+
+- **Nunca gere uma solução fechada e entregue pronta.** O candidato revisa
+  cada decisão, quer entender o "porquê" de cada escolha não-óbvia, e
+  precisa conseguir explicar qualquer linha se for questionado ao vivo.
+- **Comentários "inteligentes" são um requisito explícito do candidato**,
+  não um nice-to-have: todo trecho de código com uma decisão não-óbvia leva
+  um comentário explicando **por que** essa decisão foi tomada (e,
+  frequentemente, por que a alternativa óbvia foi descartada) — escrito para
+  quem vai ler o código depois, não para o candidato em si.
+- **Não adivinhe APIs de bibliotecas.** Antes de usar qualquer método de
+  MikroORM, NestJS, etc. cuja assinatura exata você não tem certeza, faça
+  `grep`/`view` direto em `node_modules/<pacote>/**/*.d.ts` para confirmar
+  a assinatura real. Isso já evitou vários erros nesta sessão (ver seção 6).
+- **Teste contra infraestrutura real sempre que possível**, não só mocks —
+  principalmente para concorrência (locks, `SKIP LOCKED`, constraints do
+  banco). O enunciado exige isso explicitamente (seção 13 do desafio:
+  "testes que substituem completamente PostgreSQL e SQS por mocks" é falha
+  eliminatória).
+- **Corrija a causa raiz, nunca contorne um teste para ele passar.** Nesta
+  sessão, um teste de concorrência da outbox "falhava" porque outro arquivo
+  de teste deixava dados órfãos na tabela compartilhada — a correção certa
+  foi isolar o teste (truncar estado com credencial de admin), não afrouxar
+  a asserção. Ver seção 6 para o relato completo.
+- **Rode `tsc --noEmit` sempre, além de `bun test`.** `bun test` só
+  transpila — não type-checa. Isso já pegou violações reais de
+  `exactOptionalPropertyTypes` que os testes sozinhos não pegariam.
+- **Depois de qualquer lote de edições, rode a suíte inteira de novo**
+  (domínio + integração) antes de seguir em frente. Não acumule mudanças
+  não verificadas.
+- O candidato pediu, numa revisão específica, um arquivo à parte
+  (`REVISAO-QUALIDADE.md`) documentando bugs/comentários incorretos achados
+  numa rodada de revisão pontual. Se ele pedir revisões de qualidade
+  novamente, considere repetir esse padrão: um arquivo específico, curto,
+  citando arquivo+linha+o que estava errado+a correção — não misture com o
+  changelog geral do projeto.
+
+---
+
+## 1. Decisões de arquitetura já tomadas (e por quê)
+
+Estas decisões foram discutidas e acordadas com o candidato. Não as
+reabra sem motivo forte — se precisar desviar, explique o porquê
+explicitamente antes de agir.
+
+### 1.1 Runtime: Bun nativo, sem `ts-node` nem `@nestjs/cli`
+
+O desafio exige Bun 1.x como runtime/package manager/test runner. Em vez de
+usar `@nestjs/cli` (que compila via seu próprio toolchain) ou `ts-node` (usado
+pela CLI oficial do MikroORM para migrations), **tudo roda `.ts` direto via
+`bun run`** — inclusive em produção (`Dockerfile` roda `bun run src/main.ts`,
+sem etapa de build separada). Motivo: ter dois executores de TypeScript
+diferentes no mesmo projeto (Bun para a app, `ts-node` para migrations, o
+compilador do Nest para build) é receita para "funciona no meu ambiente" —
+cada um pode interpretar `tsconfig.json` de um jeito sutilmente diferente.
+Por isso:
+- `scripts/migrate.ts` chama a API programática do `Migrator` do MikroORM
+  diretamente (`MikroORM.init()` + `orm.getMigrator().up()/down()`), não a
+  CLI oficial.
+- `package.json` não tem `@nestjs/cli` nem `@mikro-orm/cli` como dependência.
+- `Dockerfile` copia o `src/` direto pra imagem final e roda com `bun run`.
+
+### 1.2 ORM: MikroORM (não TypeORM)
+
+Preferência explícita do enunciado (seção 4). `EntityManager.transactional()`
+e `LockMode` explícito casam diretamente com a estratégia de lock escolhida
+(ver 1.3).
+
+### 1.3 Concorrência: lock pessimista (`SELECT ... FOR UPDATE`), não optimistic locking
+
+Decisão registrada e testada. O cenário obrigatório da seção 8 (saldo 100,
+duas apostas de 80 simultâneas) é resolvido de forma trivial e comprovável
+com `SELECT ... FOR UPDATE` na linha da wallet, dentro da transação do use
+case: a segunda transação só lê o saldo depois que a primeira committou, e a
+rejeição por saldo insuficiente é natural — sem loop de retry, sem
+recomputar regras de negócio no meio de um conflito de versão. `version`
+(campo do agregado `Wallet`) continua existindo e incrementando a cada
+mudança de saldo, mas como trilha de auditoria — não como mecanismo de
+controle de concorrência.
+
+**Onde isso vive no código:** `WalletRepositoryPort.findByIdForUpdate()` /
+`WalletRepository.findByIdForUpdate()`, usando
+`{ lockMode: LockMode.PESSIMISTIC_WRITE }`. Testado e comprovado (não só
+compilado) em `test/integration/wallet-repository.concurrency.spec.ts`.
+
+Para os workers concorrentes (reprocessamento de `PENDING_REFERENCE`,
+publicação da outbox), a estratégia é `LockMode.PESSIMISTIC_PARTIAL_WRITE`
+(`SELECT ... FOR UPDATE SKIP LOCKED`) — múltiplas instâncias dividem o
+trabalho pendente sem duplicar nem bloquear umas às outras. Testado em
+`test/integration/outbox-repository.concurrency.spec.ts`.
+
+### 1.4 Dois roles de Postgres — não um só
+
+- `wagering_runtime`: o role que a **aplicação** usa em produção. Tem
+  `SELECT/INSERT/UPDATE` em `wallets`, `wager_transactions`,
+  `inbox_messages`, `outbox_messages`, e **só `SELECT/INSERT`** (sem
+  `UPDATE`/`DELETE`/`TRUNCATE`) em `wallet_ledger_entries` — é isso que
+  torna a restrição de "ledger append-only" (seção 5, restrição 5, do
+  desafio) uma garantia real do banco, não só uma convenção de código.
+- O role de **migrations** (superuser local `postgres`, via
+  `MIGRATOR_DATABASE_URL`) é quem cria/altera schema e concede os grants
+  acima (migration `Migration20260826010500`, a última).
+- **Isso já causou um teste falhar de verdade**: tentar `TRUNCATE` numa
+  tabela usando a conexão `wagering_runtime` dá `permission denied` — é o
+  comportamento correto. A limpeza de estado em testes de integração usa uma
+  conexão de admin **separada** (`pg.Client` cru, com `MIGRATOR_DATABASE_URL`),
+  nunca a mesma conexão que o teste está exercitando. Ver
+  `test/integration/outbox-repository.concurrency.spec.ts`.
+
+### 1.5 Domínio puro, sem decorators de ORM/NestJS
+
+Exigência explícita do desafio (seção 6.1: "o domínio não depende de tipos
+monetários do ORM nem de decorators do NestJS"). Por isso existem DUAS
+representações para cada agregado: a classe de domínio (`src/domain/**`,
+construtor privado + factories estáticas `create`/`from`/`rehydrate`, zero
+decorators) e uma **ORM entity** separada e "burra" (`src/infrastructure/
+persistence/entities/*.orm-entity.ts`, só decorators do MikroORM, sem lógica).
+Um **mapper** (`src/infrastructure/persistence/mappers/*.mapper.ts`) é a
+única ponte entre as duas — nenhuma outra classe deveria importar a ORM
+entity de um lado nem o domínio do outro lado dessa fronteira.
+
+### 1.6 Referências entre agregados são por ID puro, nunca `@ManyToOne`
+
+Ex.: `WagerTransactionOrmEntity.walletId` é `string`, não uma relação
+navegável do MikroORM. Motivo: modelar como relação incentivaria o padrão
+`entry.wallet.balance` (carregar o agregado inteiro só pra ler um campo),
+quando quase sempre quem produz o lançamento já tem a `Wallet` em mãos. A
+integridade referencial real é a FK no schema (migrations), não a navegação
+do ORM.
+
+**Efeito colateral real e importante** (ver seção 6.1 abaixo): sem
+`@ManyToOne`, o MikroORM não tem como inferir ordem de `INSERT` entre
+agregados diferentes que se referenciam. Isso já causou um bug real.
+
+### 1.7 Money: `decimal.js` clonado, nunca `number`
+
+`src/domain/money/money.ts` clona o construtor `Decimal` (`DecimalJs.clone()`)
+em vez de usar o `Decimal` global do pacote — porque a configuração do
+`decimal.js` é global e mutável; clonar isola o domínio financeiro de
+qualquer outra parte do processo que mude `Decimal.set(...)`. Na
+persistência, `balance`/`amount` são mapeados como `string` (nunca
+`number`) nas ORM entities — ver o comentário em `wallet.orm-entity.ts`.
+
+### 1.8 `exactOptionalPropertyTypes: true` está ativo — de propósito
+
+O `tsconfig.json` está em modo estrito completo, incluindo essa flag pouco
+comum. Ela rejeita atribuir `undefined` explicitamente a uma propriedade
+opcional (`campo?: T`) a menos que o tipo diga `campo?: T | undefined`
+explicitamente. A regra usada neste projeto:
+- Se existe um call site **legítimo** onde `undefined` é produzido de
+  propósito (ex.: um ternário `kind === Refund ? ref : undefined`), o campo
+  vira `?: T | undefined` — widening deliberado, sempre com um comentário
+  explicando o call site real.
+- Se `undefined` explícito só faria sentido como erro do chamador (ex.:
+  `id?: string`, `now?: Date` — parâmetros de override para teste), o campo
+  fica `?: T` estrito, sem widening.
+- Mappers que leem colunas `NULLABLE` do Postgres sempre convertem
+  `row.campo ?? undefined` (o driver retorna `null`, nunca chave ausente).
+
+### 1.9 `payloadHash`: hash canônico determinístico
+
+`src/domain/wager-transaction/payload-hash.ts` — SHA-256 de um JSON com
+chaves ordenadas recursivamente, sobre o subconjunto de campos de negócio
+(nunca o header `Idempotency-Key`, nunca metadados de transporte). Função
+pura, testada isoladamente (ordem de chaves não muda o hash; campo
+divergente muda o hash).
+
+---
+
+## 2. Estrutura do projeto
+
+```
+src/
+  domain/                     — puro, zero dependência de infra/NestJS/ORM
+    money/                    Money (value object)
+    wallet/                   Wallet (aggregate root) + erros
+    wager-transaction/        WagerTransaction (aggregate) + FailureCode + payload-hash
+    ledger/                   WalletLedgerEntry (imutável) + erros
+    messaging/                InboxMessage, OutboxMessage, IntegrationEvent + 4 eventos concretos
+    shared/                   DomainError e as 3 subclasses base (ver seção 4)
+  application/
+    ports/                    Interfaces dos repositórios (o use case depende disto, não do MikroORM)
+    use-cases/                (AINDA NÃO EXISTE — é o próximo passo, ver seção 5)
+  infrastructure/
+    persistence/
+      entities/               ORM entities do MikroORM (*.orm-entity.ts) — só decorators
+      mappers/                Ponte domínio <-> ORM entity (*.mapper.ts)
+      repositories/           Implementações dos ports, usando MikroORM (*.repository.ts)
+  migrations/                 6 migrations escritas à mão (SQL puro via addSql)
+  config/
+    mikro-orm.config.ts       Config da CLI/migrator (usa MIGRATOR_DATABASE_URL)
+scripts/
+  migrate.ts                  Runner de migrations via API programática (up/down/pending)
+test/
+  integration/                Contra Postgres real (não mocks) — ver seção 1 e 6
+docker-compose.yml             Postgres + LocalStack (SQS FIFO) + migrate (one-shot) + 3 réplicas da app
+Dockerfile                     Multi-stage, roda bun nativo
+docker/localstack/init/        Script que cria as filas FIFO no boot do LocalStack
+CHALLENGE-README.md            O enunciado original do desafio, na íntegra
+REVISAO-QUALIDADE.md           Log de uma revisão de qualidade pontual (ver seção 0)
+```
+
+---
+
+## 3. Status atual — o que está pronto, testado e verificado
+
+**Tudo abaixo foi verificado nesta sessão: `tsc --noEmit` limpo (modo
+estrito completo) + suíte de testes passando, rodada mais de uma vez para
+confirmar ausência de flakiness.**
+
+### Camada de domínio — completa
+- `Money`, `Wallet`, `WalletLedgerEntry`, `WagerTransaction` (máquina de
+  estados completa), `FailureCode` (taxonomia da seção 7.2), `InboxMessage`,
+  `OutboxMessage`, `IntegrationEvent` + os 4 eventos concretos mínimos
+  (`WagerTransactionProcessed`, `WagerTransactionRejected`,
+  `WalletBalanceChanged`, `WagerTransactionPendingReference`).
+- **79 testes unitários passando** (`bun test src/domain`), cobrindo: escala
+  e validação de `Money`; invariantes de `Wallet` (incluindo o cenário
+  obrigatório da seção 8 em memória); transições de estado de
+  `WagerTransaction`; direção de ledger de `ROLLBACK` (inversa da
+  referência); hash canônico do payload; ciclo de vida de inbox/outbox
+  incluindo backoff exponencial.
+
+### Migrations — completas, testadas contra Postgres real
+6 migrations (`src/migrations/Migration202608260100{00,10,20,30,40,50}.ts`):
+1. `wallets` (UNIQUE player+currency, CHECK saldo ≥ 0)
+2. `wager_transactions` (UNIQUE provider+external_id, UNIQUE idempotency_key,
+   CHECK kind/status válidos, CHECK referência exigida só para REFUND/ROLLBACK,
+   índice parcial para o worker de PENDING_REFERENCE)
+3. `wallet_ledger_entries` (CHECK de aritmética balanceBefore±amount=balanceAfter,
+   CHECK amount > 0)
+4. `inbox_messages` (PK composta consumer_name+message_id)
+5. `outbox_messages` (JSONB, índice parcial para claim de mensagens due)
+6. Role `wagering_runtime` + grants restritos (ver seção 1.4)
+
+Todas testadas com `up`, `down` completo, `up` de novo — e as CHECK
+constraints e os grants restritos foram testados com **tentativas reais de
+violação** (não só lidos no código): saldo negativo, wallet duplicada,
+REFUND sem referência, aritmética de ledger errada, status inconsistente com
+failure_code — todas rejeitadas pelo Postgres. `UPDATE`/`DELETE` no ledger
+como `wagering_runtime` → `permission denied`, confirmado na prática.
+
+### Camada de infraestrutura — completa para os 5 agregados
+Entities ORM, mappers e repositórios (com ports em `application/ports/`)
+para: `Wallet`, `WagerTransaction`, `WalletLedgerEntry`, `InboxMessage`,
+`OutboxMessage`. Padrão consistente em todos: métodos que participam de uma
+transação de negócio recebem o `EntityManager` ativo como parâmetro
+explícito (nunca abrem transação própria) — quem possui a fronteira da
+transação é sempre quem chama (futuramente, o use case).
+
+### Testes de integração — 4 passando, contra Postgres real
+- `wallet-repository.concurrency.spec.ts`: cenário obrigatório da seção 8
+  (duas apostas de 80 contra saldo de 100, concorrência real) + wallets
+  diferentes não se bloqueiam.
+- `outbox-repository.concurrency.spec.ts`: dois publishers concorrentes
+  nunca pegam a mesma linha (`SKIP LOCKED` real, duas transações
+  sobrepostas de verdade via `em.transactional()` + sincronização por
+  promises).
+- `full-bet-flow.spec.ts`: ensaio do fluxo completo de uma BET (lock da
+  wallet + débito + ledger + WagerTransaction + 2 eventos na outbox, tudo
+  atômico) — a lógica que o use case real vai formalizar.
+
+### Docker / infraestrutura local
+`docker-compose.yml`, `Dockerfile`, script de init do LocalStack — escritos
+e validados sintaticamente (YAML parseado com Python), mas **nunca rodados
+de ponta a ponta**, porque o sandbox onde este trabalho foi feito não tinha
+Docker disponível (Postgres foi instalado via `apt` diretamente no sandbox
+para poder testar migrations/repositórios contra banco real — ver seção 7).
+**Primeira coisa a fazer no ambiente com Docker: `docker compose up` e
+confirmar que sobe limpo.**
+
+### Ainda não existe
+- Camada de aplicação (use cases) — ver seção 5, é o próximo passo, já
+  começado (port `findAppliedReversal` adicionado, use case ainda não
+  escrito).
+- Controllers HTTP, consumer SQS, workers (outbox publisher, reprocessamento
+  de PENDING_REFERENCE), `src/main.ts` (bootstrap NestJS).
+- Testes de concorrência da seção 13 que ainda faltam: 50 requisições
+  idênticas em paralelo, ≥3 instâncias reais, worker morto entre commit e
+  ack, ROLLBACK/REFUND antes da referência, reinício com prova de
+  consistência.
+- Observabilidade (logs estruturados, métricas), `README.md` de setup,
+  `ARCHITECTURE.md` de decisões.
+- Autenticação: **decisão já tomada** — não implementar (vale 0 pontos na
+  seção 14 do desafio). Documentar isso no `ARCHITECTURE.md` quando ele for
+  escrito, e deixar um `AuthGuard` no-op como ponto de extensão.
+
+---
+
+## 4. Taxonomia de `FailureCode` já definida
+
+Em `src/domain/wager-transaction/failure-code.ts`. Não redefina do zero —
+estenda se precisar de mais um código, seguindo o mesmo padrão de
+categorias:
+
+- **Saldo**: `INSUFFICIENT_BALANCE` (BET sem saldo) vs.
+  `REVERSAL_WOULD_CAUSE_NEGATIVE_BALANCE` (REFUND/ROLLBACK que zeraria —
+  são códigos diferentes de propósito, regra 9 da seção 7 do desafio).
+- **Moeda**: `CURRENCY_MISMATCH`.
+- **Referência**: `REFERENCE_NOT_FOUND`, `REFERENCE_CONTEXT_MISMATCH`,
+  `REFERENCE_KIND_NOT_ALLOWED`, `REFERENCE_NOT_REVERSIBLE`,
+  `REFERENCE_ALREADY_REVERSED`, `REFERENCE_AMOUNT_MISMATCH` — mapeiam
+  diretamente pras regras 2 a 5 da seção 7 do desafio.
+- **Wallet**: `WALLET_NOT_FOUND`, `WALLET_PLAYER_MISMATCH`.
+- **Estrutural**: `OPENING_KIND_NOT_ALLOWED_EXTERNALLY`.
+- **Infraestrutura**: `INFRASTRUCTURE_PERMANENT_FAILURE` (usado com
+  `fail()`, não `reject()`).
+
+A hierarquia de erros de domínio (`src/domain/shared/domain-error.ts`) tem
+3 categorias abstratas, cada uma com uma semântica HTTP pretendida:
+`DomainValidationError` (→ 400, payload malformado),
+`BusinessRuleViolationError` (→ rejeição de negócio, tem `FailureCode`),
+`InvariantViolationError` (→ bug de programação, nunca deveria acontecer em
+produção — não é algo que o provedor externo possa causar).
+
+---
+
+## 5. Trabalho em andamento — o use case `ProcessWagerTransaction`
+
+Isto é o **coração do sistema** e o próximo passo imediato. Estado exato
+neste momento:
+
+**Já feito:** `WagerTransactionRepositoryPort.findAppliedReversal(em,
+referenceTransactionId, kind)` foi adicionado (port + implementação) — serve
+pra checar a regra 4 da seção 7 ("uma referência não pode ser revertida duas
+vezes pelo mesmo tipo de operação"). `tsc` limpo, suíte inteira passando
+depois dessa adição.
+
+**Ainda não escrito:** o use case em si. O design (discutido mas não
+implementado ainda) segue este algoritmo:
+
+1. **Fast path de idempotência** (fora de transação): computar `payloadHash`
+   a partir do subconjunto de campos de negócio do comando
+   (`computeCanonicalPayloadHash`), então `findByIdempotencyKey`. Se achar:
+   comparar hash — igual → `idempotentReplay` com o resultado já existente;
+   diferente → `idempotencyConflict` (409). Isso é só uma otimização (evita
+   travar a wallet à toa pra um replay conhecido) — **não é a garantia
+   real**, que é a constraint UNIQUE no banco (passo 7).
+2. Se não achou (ou é uma corrida de primeira submissão): checar se a
+   wallet existe (`findByIdForUpdate` já dentro da transação) — se não
+   existir, retornar `walletNotFound` **sem** criar nenhuma linha de
+   `WagerTransaction` (a FK não deixaria mesmo: `wallet_id` é `NOT NULL
+   REFERENCES wallets`). Se existir mas `playerId` não bater →
+   `walletPlayerMismatch`.
+3. Construir a `WagerTransaction` via `WagerTransaction.create()` (nasce em
+   `PENDING`, em memória).
+4. Se `transaction.requiresReference()` (REFUND/ROLLBACK): resolver a
+   referência via `findByProviderAndExternalId`. Não achou →
+   `transaction.markPendingReference()`, persistir só a transação + emitir
+   `WagerTransactionPendingReference`, retornar `pendingReference` (**sem**
+   tocar na wallet). Achou → validar, nesta ordem, as regras 2, 3, 4 e 5 da
+   seção 7 (contexto igual, kind permitido, `findAppliedReversal` vazio,
+   valor igual) — qualquer falha vira `transaction.reject(FailureCode
+   correspondente)`.
+5. Se passou nas validações (ou é BET/WIN/LOSS, que não têm referência):
+   aplicar a regra de saldo. `LOSS` não mexe em saldo
+   (`affectsBalance() === false`) — só `markProcessed()`. Os demais: calcular
+   `transaction.ledgerDirectionFor(reference?)`, chamar `wallet.debit()` ou
+   `wallet.credit()` (que já lança `InsufficientBalanceError` internamente)
+   dentro de um `try/catch` que traduz pro `FailureCode` certo — **atenção**:
+   `InsufficientBalanceError` genérico vira `INSUFFICIENT_BALANCE` se for
+   `BET`, mas vira `REVERSAL_WOULD_CAUSE_NEGATIVE_BALANCE` se for
+   REFUND/ROLLBACK (é o use case que sabe o contexto, não a `Wallet` — ver o
+   comentário em `wallet.ts` sobre isso).
+6. **Ordem de flush importa** (ver seção 6.1 abaixo): persistir e dar
+   `flush()` na `WagerTransaction` **primeiro**, separadamente, antes de
+   persistir `WalletLedgerEntry` (que tem FK pra ela). O update da `Wallet`
+   e os inserts na `OutboxMessage` podem ir juntos no flush final (outbox
+   não tem FK pra nada).
+7. Se o `flush()` do passo 6 falhar por violação da constraint UNIQUE em
+   `idempotency_key` (a corrida real de duas requisições concorrentes
+   idênticas) ou em `(provider_id, external_transaction_id)`: capturar,
+   deixar a transação dar rollback, e refazer a MESMA lógica do passo 1
+   (agora a linha da outra requisição já deve estar visível) fora de uma
+   nova transação.
+
+Ainda faltam decidir/implementar: o tipo de retorno exato do use case (um
+discriminated union cobrindo `processed | rejected | pendingReference |
+idempotentReplay | idempotencyConflict | walletNotFound |
+walletPlayerMismatch` é o rascunho mais recente), o `Command` de entrada, e
+os testes (pelo menos: BET com sucesso, BET sem saldo, REFUND feliz,
+REFUND com referência ausente → PENDING_REFERENCE, replay idempotente,
+conflito de idempotência).
+
+---
+
+## 6. Lições aprendidas nesta sessão — leia antes de repetir os mesmos erros
+
+### 6.1 MikroORM não infere ordem de INSERT sem relações declaradas
+
+Como as referências entre agregados são IDs puros (decisão 1.6), o MikroORM
+não tem grafo de relações pra calcular ordem de commit. Persistir, no MESMO
+`flush()`, duas linhas novas onde uma referencia a outra por FK (ex.: uma
+`Wallet` nova + uma `WagerTransaction` nova que aponta pra ela) pode gerar os
+`INSERT`s na ordem errada e violar a FK — **isso já aconteceu de verdade**
+num teste. A correção não é reintroduzir `@ManyToOne`: é dar `flush()`
+explícito e separado na linha "pai" antes de persistir a linha "filha" que
+depende dela, quando ambas são novas na mesma transação. Isso importa em
+pelo menos dois lugares: o fluxo de abertura de wallet (`Wallet` +
+`WagerTransaction` OPENING novos juntos) e o use case principal
+(`WagerTransaction` nova + `WalletLedgerEntry` nova).
+
+Quando a wallet **já existe** (é um `UPDATE`, não `INSERT`), esse problema
+não se aplica — só as linhas verdadeiramente novas entre si têm risco de
+ordem.
+
+### 6.2 `em.begin()`/`.commit()` manual é arriscado para provar concorrência em teste
+
+Numa investigação real (documentada em detalhe no histórico da conversa),
+usar `em.fork()` + `begin()`/`commit()` manual pra simular duas transações
+concorrentes produziu resultados inconsistentes — indício de que chamadas
+soltas em EMs "forkados" sem um `transactional()` explícito podem resolver
+pra conexões diferentes do pool entre chamadas, fazendo um lock parecer
+liberado antes da hora. A correção foi usar `em.transactional(cb, { ... })`
+(a API oficialmente documentada, com binding de conexão garantido do início
+ao fim do callback) e orquestrar a sobreposição real das duas transações via
+promises (uma resolve/libera a outra na hora certa) — ver
+`outbox-repository.concurrency.spec.ts` pro padrão exato.
+
+### 6.3 Testes de integração compartilhando um Postgres real precisam de isolamento explícito
+
+`claimDue()`/`claimDuePendingReferences()` operam sobre a tabela inteira,
+sem escopo por execução de teste (correto — é assim que a interface real
+precisa se comportar). Isso significa que linhas deixadas por OUTRO arquivo
+de teste (ex.: `full-bet-flow.spec.ts` insere outbox messages e nunca as
+publica) contaminam contagens exatas de testes que rodam depois. Cada
+arquivo de teste que faz asserção de cardinalidade exata sobre uma tabela
+compartilhada precisa estabelecer seu próprio estado limpo (`TRUNCATE` via
+conexão de admin) no `beforeAll` — não confiar em ordem de execução entre
+arquivos.
+
+### 6.4 `player_id`/outras colunas com UNIQUE precisam de valores únicos por execução de teste
+
+Um teste que usa um valor fixo (`'player-concurrency-test'`) pra uma coluna
+com constraint `UNIQUE` passa uma vez e falha em todo re-run subsequente
+contra o mesmo banco (sem `TRUNCATE`/rollback entre execuções). Usar
+`randomUUID()` no valor sempre que a coluna tiver unicidade.
+
+### 6.5 `bun test` não type-checa — sempre rode `tsc --noEmit` também
+
+Vários erros reais de `exactOptionalPropertyTypes` só apareceram ao rodar
+`npx tsc --noEmit` diretamente; a suíte `bun test` (que só transpila)
+passava por cima deles.
+
+### 6.6 Verifique a API real antes de usar, especialmente do `@mikro-orm/nestjs`
+
+`@InjectEntityManager()` só é necessário (e só funciona) com múltiplas
+conexões nomeadas (`contextName`). Com uma única conexão (o caso deste
+projeto), o `@mikro-orm/nestjs` registra a própria classe `EntityManager`
+como token de injeção — usar o decorator resolveria pra um token
+inexistente. Isso só foi descoberto lendo o código-fonte do pacote
+(`mikro-orm-core.module.js`) diretamente, não a documentação. Pratique o
+mesmo hábito: quando o comportamento de uma lib não é óbvio, leia o
+`.js`/`.d.ts` relevante em `node_modules` antes de escrever código que
+depende dele.
+
+---
+
+## 7. Como rodar localmente
+
+O ambiente onde este trabalho começou **não tinha Docker disponível**, então
+o Postgres foi instalado via `apt-get install postgresql postgresql-contrib`
+diretamente no sandbox, como substituto temporário do `docker-compose.yml`
+real. **No seu ambiente (com Docker), prefira `docker compose up` — é o
+caminho pretendido e é o que o avaliador vai usar.**
+
+Se por algum motivo Docker não estiver disponível e for preciso repetir a
+configuração manual:
+
+```bash
+apt-get update && apt-get install -y postgresql postgresql-contrib
+service postgresql start
+su postgres -c "psql -c \"ALTER USER postgres WITH PASSWORD 'postgres_dev_only';\""
+su postgres -c "psql -c \"CREATE DATABASE jungle_gaming;\""
+
+export MIGRATOR_DATABASE_URL="postgres://postgres:postgres_dev_only@localhost:5432/jungle_gaming"
+export RUNTIME_DB_PASSWORD="runtime_dev_only"
+bun install
+bun run scripts/migrate.ts up
+
+export DATABASE_URL="postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming"
+bun test src/domain            # 79 testes, não precisa de banco
+bun test test/integration      # precisa de DATABASE_URL e Postgres migrado
+npx tsc --noEmit                # sempre, além do bun test
+```
+
+Note que o serviço `postgresql` do `apt` **não sobrevive a reinícios do
+container/sandbox** — se um teste falhar com `ECONNREFUSED`, o primeiro
+passo é `service postgresql start` de novo antes de investigar qualquer
+outra coisa.
+
+Com Docker disponível, o fluxo pretendido é simplesmente:
+
+```bash
+docker compose up --build
+# noutro terminal, ou aguardando o serviço `migrate` completar sozinho:
+bun test src/domain
+DATABASE_URL=postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming \
+  bun test test/integration
+```
+
+---
+
+## 8. Prioridades (do plano original, baseado na tabela de pontos da seção 14)
+
+| Bloco | Pontos | Status |
+|---|---|---|
+| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio e infra prontos; use case (o que realmente exercita tudo isso) é o próximo passo |
+| Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM |
+| Testes | 10 | 79 unit + 4 integração reais; faltam os testes de concorrência restantes da seção 13 |
+| Observabilidade | 5 | Não iniciado |
+| Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
+| Autenticação | 0 | Decisão tomada: não implementar, documentar a decisão quando `ARCHITECTURE.md` existir |
+
+**Ordem sugerida a partir daqui:** (1) terminar o use case
+`ProcessWagerTransaction` com testes reais cobrindo os principais caminhos;
+(2) controllers HTTP + consumer SQS reusando o mesmo use case (exigência
+explícita da seção 10: "reutilizar o mesmo use case da entrada HTTP"); (3)
+workers de outbox e de reprocessamento de PENDING_REFERENCE; (4) os testes
+de concorrência restantes da seção 13; (5) observabilidade básica; (6)
+`README.md` + `ARCHITECTURE.md` por último, quando há decisões reais
+tomadas para documentar (não antes).
