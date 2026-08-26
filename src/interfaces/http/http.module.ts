@@ -3,6 +3,7 @@ import { TerminusModule } from '@nestjs/terminus';
 import { ApplicationModule } from '../../application/application.module';
 import { PersistenceModule } from '../../infrastructure/persistence/persistence.module';
 import { WalletsController } from './wallets/wallets.controller';
+import { WageringController } from './wagering/wagering.controller';
 import { HealthController } from './health/health.controller';
 
 /**
@@ -16,6 +17,6 @@ import { HealthController } from './health/health.controller';
  */
 @Module({
   imports: [ApplicationModule, PersistenceModule, TerminusModule],
-  controllers: [WalletsController, HealthController],
+  controllers: [WalletsController, WageringController, HealthController],
 })
 export class HttpInterfaceModule {}

@@ -20,6 +20,14 @@ export class WagerTransactionRepository implements WagerTransactionRepositoryPor
     return row ? WagerTransactionMapper.toDomain(row) : null;
   }
 
+  async findOneByProviderAndExternalId(
+    providerId: string,
+    externalTransactionId: string,
+  ): Promise<WagerTransaction | null> {
+    const row = await this.em.findOne(WagerTransactionOrmEntity, { providerId, externalTransactionId });
+    return row ? WagerTransactionMapper.toDomain(row) : null;
+  }
+
   async findByProviderAndExternalId(
     em: EntityManager,
     providerId: string,

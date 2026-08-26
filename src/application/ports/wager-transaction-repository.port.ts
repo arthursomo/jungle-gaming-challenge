@@ -14,6 +14,17 @@ export interface WagerTransactionRepositoryPort {
   findByIdempotencyKey(idempotencyKey: string): Promise<WagerTransaction | null>;
 
   /**
+   * Leitura simples — mesmo par (providerId, externalTransactionId) de
+   * `findByProviderAndExternalId` abaixo, mas fora de qualquer transação,
+   * para `GET /providers/:providerId/wagering/transactions/:externalTransactionId`
+   * (seção 9). Nome diferente (não uma sobrecarga do método de baixo) pelo
+   * mesmo motivo que `WalletRepositoryPort` separa `findById` de
+   * `findByIdForUpdate`: são leituras com contratos de concorrência
+   * diferentes, não a mesma operação com um parâmetro opcional.
+   */
+  findOneByProviderAndExternalId(providerId: string, externalTransactionId: string): Promise<WagerTransaction | null>;
+
+  /**
    * Usado para resolver a referência de um REFUND/ROLLBACK (regras 2-5,
    * seção 7). Chamado DENTRO da transação que já travou a wallet — não
    * precisa de lock próprio: a referência pertence à mesma wallet já travada
