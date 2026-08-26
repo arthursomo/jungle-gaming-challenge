@@ -36,7 +36,7 @@ services:
       test:
         [
           'CMD-SHELL',
-          'curl -sf http://localhost:4566/_localstack/health | grep -q "\"sqs\": \"available\""',
+          'curl -sf http://localhost:4566/_localstack/health | grep -q "\"sqs\": \"running\""',
         ]
       interval: 3s
       timeout: 3s

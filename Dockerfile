@@ -22,6 +22,7 @@ COPY --from=deps /app/node_modules ./node_modules
 COPY package.json bun.lock* ./
 COPY tsconfig.json ./
 COPY src ./src
+COPY scripts ./scripts
 
 # Usuário não-root — a imagem oficial do Bun já vem com o usuário `bun`.
 USER bun
