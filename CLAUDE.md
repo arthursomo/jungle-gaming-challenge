@@ -459,11 +459,61 @@ automaticamente (exigência explícita da seção 9). 4 testes de integração
 detectada com o sinal certo, wallet inexistente, sequência CREDIT/DEBIT
 somada corretamente.
 
+### Testes de concorrência da seção 13 (concluídos) — `test/concurrency/`
+
+**Decisão de arquitetura tomada explicitamente com o candidato** (não
+assumida sozinha): os 4 cenários que ainda faltavam (50 requisições
+idênticas em paralelo, ≥3 instâncias, worker morto entre commit e ack,
+reinício com prova de consistência — os outros 4 da seção 13 já estavam
+cobertos por testes existentes, ver abaixo) rodam como **múltiplas
+instâncias simuladas no mesmo processo** (forks de `EntityManager`
+separados, conexões independentes do pool) contra Postgres/LocalStack
+reais — não Docker orquestrado de verdade para a suíte principal. O
+racional: as garantias sendo testadas (lock de linha, `SKIP LOCKED`,
+constraint UNIQUE, idempotência, segurança de redelivery) são inteiramente
+do Postgres/SQS, que não distinguem chamadores por processo do SO —
+simular múltiplas instâncias no mesmo processo prova exatamente a mesma
+coisa que containers separados provariam, sem a flakiness que orquestração
+real de Docker introduz (corrida de startup, timing de health check,
+matar processo no instante exato certo). Vale citar isso na entrevista se
+perguntarem por que não é tudo em containers separados.
+
+- `fifty-parallel-identical-requests.spec.ts`: 50 submissões idênticas
+  concorrentes → exatamente 1 débito, as outras 49 resolvidas via
+  `idempotentReplay`/a recorrência de `UniqueConstraintViolationException`.
+  Achou um bug real no PRÓPRIO teste (lição 6.4 de novo): idempotencyKey
+  fixo colidia com uma linha já commitada de uma execução anterior (com
+  walletId diferente — um conflito de payload genuíno, não um acidente do
+  test runner) — corrigido randomizando por execução.
+- `worker-killed-before-ack.spec.ts`: sobrescreve o `ack()` privado de UMA
+  instância do consumer pra nunca confirmar (indistinguível, do ponto de
+  vista do SQS, de o processo morrer ali) depois que a transação já
+  commitou de verdade; uma SEGUNDA instância, sem nenhum patch, pega a
+  redelivery real do SQS (espera de verdade o VisibilityTimeout de 30s
+  expirar) e confirma via a linha de inbox — não só ausência de duplo
+  débito — que o dedup foi o que realmente evitou a duplicata.
+- `restart-consistency.spec.ts`: fecha a instância de MikroORM inteira
+  (`orm.close(true)` — derruba o pool, descarta qualquer estado em memória)
+  e abre uma nova do zero; prova que uma linha `PENDING_REFERENCE` criada
+  ANTES sobrevive e é retomada por uma instância NOVA do worker depois, e
+  reconcilia `wallet.balance` contra o ledger com o invariante exato da
+  seção 13.
+- `three-real-instances.smoke.spec.ts`: complementar, NÃO faz parte do
+  `bun run test:concurrency` padrão — exige
+  `docker compose up -d postgres localstack migrate app app-2 app-3`
+  primeiro (falha com mensagem clara se não estiverem no ar). É a
+  demonstração LITERAL de "3+ instâncias reais": manda a mesma operação
+  idempotente pros 3 containers de verdade ao mesmo tempo. Verificado 3x
+  contra os containers reais.
+
+Os outros 4 cenários da seção 13 já estavam cobertos antes desta sessão:
+disputa de saldo na mesma wallet e wallets diferentes em paralelo
+(`wallet-repository.concurrency.spec.ts`), dois publishers na mesma outbox
+(`outbox-repository.concurrency.spec.ts`), ROLLBACK/REFUND antes da
+referência (`process-wager-transaction.use-case.spec.ts` +
+`pending-reference-reprocessor.worker.spec.ts`).
+
 ### Ainda não existe
-- Testes de concorrência da seção 13 que ainda faltam: 50 requisições
-  idênticas em paralelo, ≥3 instâncias reais, worker morto entre commit e
-  ack, ROLLBACK/REFUND antes da referência, reinício com prova de
-  consistência.
 - Observabilidade além do que os logs estruturados do Nest já dão de
   graça (logs de query do MikroORM, logs por evento nos workers/consumer) —
   nenhuma métrica (Prometheus/`prom-client`, já uma dependência instalada
@@ -808,17 +858,17 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 |---|---|---|
 | Correção financeira + Concorrência + Idempotência + Mensageria | 70 | **Completo**: domínio, infra, os 2 use cases, a API HTTP (wallets + wagering), o consumer SQS e os 2 workers (outbox publisher, reprocessamento de PENDING_REFERENCE) prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app` com os 3 componentes de fundo rodando) |
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
-| Testes | 10 | 80 unit + 32 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação + 3 do consumer SQS + 2 do outbox publisher + 2 do reprocessador + 4 de reconciliação); faltam os testes de concorrência restantes da seção 13 |
+| Testes | 10 | **Completo**: 80 unit + 32 integração + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
 | Observabilidade | 5 | Logs estruturados do Nest (query logs, eventos de negócio por outcome, divergências de reconciliação) já existem como efeito colateral; nenhuma métrica dedicada (`prom-client` instalado, não usado) |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** (1) os testes de concorrência restantes
-da seção 13 (agora possíveis de verdade contra HTTP real, com 3+ instâncias
-— o `docker-compose.yml` já tem `app`/`app-2`/`app-3` prontos para isso);
-(2) métricas básicas (`prom-client` já é dependência, só falta
-instrumentar); (3) `README.md` + `ARCHITECTURE.md` por último, quando há
-decisões reais tomadas para documentar (não antes) — nesse ponto o bloco de
-70 pontos já está completo, então o retorno marginal de mais tempo aí é
-menor do que fechar os blocos de testes/observabilidade/documentação que
-ainda têm gaps.
+**Ordem sugerida a partir daqui:** com os blocos de 70 e 10 pontos
+completos, os únicos gaps reais que restam são observabilidade e
+documentação: (1) métricas básicas (`prom-client` já é dependência, só
+falta instrumentar contadores/histogramas nos pontos-chave: transações
+processadas por outcome, saldo de mensagens na outbox, tentativas de
+reprocessamento); (2) `README.md` (setup, como rodar, como testar) +
+`ARCHITECTURE.md` (decisões e seus porquês — praticamente já escrito,
+espalhado pelos comentários do código e por este arquivo; o trabalho aqui é
+consolidar, não descobrir).
