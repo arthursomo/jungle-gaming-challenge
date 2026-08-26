@@ -230,12 +230,12 @@ confirmar ausência de flakiness.**
   `OutboxMessage`, `IntegrationEvent` + os 4 eventos concretos mínimos
   (`WagerTransactionProcessed`, `WagerTransactionRejected`,
   `WalletBalanceChanged`, `WagerTransactionPendingReference`).
-- **79 testes unitários passando** (`bun test src/domain`), cobrindo: escala
+- **80 testes unitários passando** (`bun test src/domain`), cobrindo: escala
   e validação de `Money`; invariantes de `Wallet` (incluindo o cenário
   obrigatório da seção 8 em memória); transições de estado de
   `WagerTransaction`; direção de ledger de `ROLLBACK` (inversa da
   referência); hash canônico do payload; ciclo de vida de inbox/outbox
-  incluindo backoff exponencial.
+  incluindo backoff exponencial; default de round/game em `createOpening()`.
 
 ### Migrations — completas, testadas contra Postgres real
 6 migrations (`src/migrations/Migration202608260100{00,10,20,30,40,50}.ts`):
@@ -264,7 +264,47 @@ transação de negócio recebem o `EntityManager` ativo como parâmetro
 explícito (nunca abrem transação própria) — quem possui a fronteira da
 transação é sempre quem chama (futuramente, o use case).
 
-### Testes de integração — 4 passando, contra Postgres real
+### Camada de aplicação — completa (2 use cases)
+- `ProcessWagerTransactionUseCase` (seção 5) — o coração do sistema.
+- `OpenWalletUseCase` — abertura de wallet (POST /wallets), com a cadeia de
+  FK wallets → wager_transactions → wallet_ledger_entries.
+
+Ambos seguem o mesmo formato: fast-path de idempotência fora de transação,
+`em.transactional(cb, { clear: true })` para o caminho real, catch de
+`UniqueConstraintViolationException` para a corrida de duas requisições
+concorrentes idênticas. Ver seção 5 para o racional completo.
+
+### Camada de interface HTTP — bootstrap + wallets + wagering (seção 9)
+`src/main.ts` + `src/app.module.ts` existem e sobem de verdade. Rotas
+mapeadas: `POST /wallets`, `GET /wallets/:walletId`, `GET
+/wallets/:walletId/ledger` (paginação por cursor real — seek pagination por
+`(created_at, id)`, não OFFSET), `POST /wagering/transactions`, `GET
+/wagering/transactions/:transactionId`, `GET
+/providers/:providerId/wagering/transactions/:externalTransactionId`, `GET
+/health/live`, `GET /health/ready`. `HttpExceptionFilter`
+(`src/interfaces/http/common/http-exception.filter.ts`) normaliza TODO erro
+— `DomainError` e erros nativos do Nest (`ValidationPipe`, 404 de rota) — no
+mesmo envelope `{failureCode, message}`. `NoopAuthGuard` registrado
+globalmente (ponto de extensão documentado, seção 8: autenticação não
+implementada de propósito).
+
+**Mapeamento HTTP decidido** (seção 9 pede clareza e consistência, não uma
+tabela específica): 200 processado/replay idempotente, 202
+`pendingReference`, 422 rejeitado por regra de negócio (com `failureCode` no
+corpo), 404 wallet/transação não encontrada (inclusive `walletPlayerMismatch`
+— nunca revela que um walletId pertence a outro player), 409 conflito de
+idempotência ou wallet duplicada, 400 payload malformado ou header
+`Idempotency-Key` ausente.
+
+Verificado com requisições HTTP reais via `curl` contra o app rodando
+(`bun run src/main.ts`) + Postgres do Docker — não só testes automatizados:
+todo caminho feliz e de erro dos dois controllers, nas duas idas. Um bug só
+apareceu assim (não em `tsc` nem em `bun test`, que nunca fazem uma
+requisição HTTP de verdade): o handler de `POST /wagering/transactions`
+saía com o 201 padrão do Nest para POST em vez do 200 pretendido —
+corrigido com `@HttpCode(HttpStatus.OK)` explícito.
+
+### Testes de integração — 21 passando, contra Postgres real
 - `wallet-repository.concurrency.spec.ts`: cenário obrigatório da seção 8
   (duas apostas de 80 contra saldo de 100, concorrência real) + wallets
   diferentes não se bloqueiam.
@@ -274,7 +314,16 @@ transação é sempre quem chama (futuramente, o use case).
   promises).
 - `full-bet-flow.spec.ts`: ensaio do fluxo completo de uma BET (lock da
   wallet + débito + ledger + WagerTransaction + 2 eventos na outbox, tudo
-  atômico) — a lógica que o use case real vai formalizar.
+  atômico) — o rascunho que o use case real formalizou.
+- `process-wager-transaction.use-case.spec.ts` (10 testes): BET
+  sucesso/saldo insuficiente, LOSS, REFUND feliz/pending-reference/já-
+  revertida, idempotência replay/conflito, wallet not-found/player-mismatch.
+- `open-wallet.use-case.spec.ts` (4 testes): saldo zero, saldo positivo com
+  OPENING+ledger+eventos, conflito de (player, currency), mesma wallet em
+  moedas diferentes não conflita.
+- `wallet-ledger-entry-repository.pagination.spec.ts` (3 testes): seek
+  pagination por cursor sem pular/repetir linhas, primeira página sem
+  cursor, default de `limit`.
 
 ### Docker / infraestrutura local
 `docker-compose.yml`, `Dockerfile`, script de init do LocalStack — validados
@@ -303,8 +352,15 @@ rodados duas vezes) cobrindo BET (sucesso/saldo insuficiente), LOSS, REFUND
 validação de wallet (not-found/player-mismatch).
 
 ### Ainda não existe
-- Controllers HTTP, consumer SQS, workers (outbox publisher, reprocessamento
-  de PENDING_REFERENCE), `src/main.ts` (bootstrap NestJS).
+- Consumer SQS (deduplicação por inbox, ack só após commit, distinção
+  negócio/transitório/permanente, DLQ, graceful shutdown em SIGTERM — seção
+  10) e os workers (outbox publisher — seção 11 — e reprocessamento de
+  PENDING_REFERENCE — seção 7.1). Nenhum cliente SQS foi criado ainda; o
+  indicador de `/health/ready` só checa Postgres por enquanto (ver
+  `HealthController`).
+- Endpoint de reconciliação (`POST /wallets/:walletId/reconciliation`,
+  seção 9) — recalcular saldo a partir do ledger e comparar com o saldo
+  armazenado.
 - Testes de concorrência da seção 13 que ainda faltam: 50 requisições
   idênticas em paralelo, ≥3 instâncias reais, worker morto entre commit e
   ack, ROLLBACK/REFUND antes da referência, reinício com prova de
@@ -312,8 +368,9 @@ validação de wallet (not-found/player-mismatch).
 - Observabilidade (logs estruturados, métricas), `README.md` de setup,
   `ARCHITECTURE.md` de decisões.
 - Autenticação: **decisão já tomada** — não implementar (vale 0 pontos na
-  seção 14 do desafio). Documentar isso no `ARCHITECTURE.md` quando ele for
-  escrito, e deixar um `AuthGuard` no-op como ponto de extensão.
+  seção 14 do desafio). `NoopAuthGuard` já existe e está registrado
+  globalmente como ponto de extensão (`src/interfaces/http/auth/`);
+  documentar a decisão no `ARCHITECTURE.md` quando ele for escrito.
 
 ---
 
@@ -562,6 +619,20 @@ DATABASE_URL=postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_
   bun test test/integration
 ```
 
+Para subir só o app (sem os serviços `app*` do compose, que ainda não
+existem de verdade em imagem — rode local direto, contra o Postgres do
+compose):
+
+```bash
+DATABASE_URL=postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming \
+  PORT=3000 bun run src/main.ts
+
+# noutro terminal:
+curl http://localhost:3000/health/ready
+curl -X POST http://localhost:3000/wallets -H "Content-Type: application/json" \
+  -d '{"playerId":"p1","initialBalance":{"amount":"100.00","currency":"BRL"}}'
+```
+
 O projeto virou um repositório git numa sessão posterior (`git init` +
 commits granulares a partir daí) — não veio versionado desde o começo, o
 commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
@@ -572,17 +643,18 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 
 | Bloco | Pontos | Status |
 |---|---|---|
-| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio, infra e o use case `ProcessWagerTransaction` prontos e testados; faltam os controllers HTTP, o consumer SQS e os workers que o expõem de verdade |
-| Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM |
-| Testes | 10 | 79 unit + 14 integração reais (4 de repositório/fluxo + 10 do use case); faltam os testes de concorrência restantes da seção 13 |
+| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio, infra, os 2 use cases e a API HTTP (wallets + wagering) prontos, testados e verificados via HTTP real; faltam o consumer SQS e os workers (outbox publisher, reprocessamento de PENDING_REFERENCE) |
+| Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina (controllers não têm regra de negócio) |
+| Testes | 10 | 80 unit + 21 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação); faltam os testes de concorrência restantes da seção 13 |
 | Observabilidade | 5 | Não iniciado |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
-| Autenticação | 0 | Decisão tomada: não implementar, documentar a decisão quando `ARCHITECTURE.md` existir |
+| Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** (1) controllers HTTP + consumer SQS
-reusando o `ProcessWagerTransaction` já pronto (exigência explícita da
-seção 10: "reutilizar o mesmo use case da entrada HTTP"); (2) workers de
-outbox e de reprocessamento de PENDING_REFERENCE; (3) os testes de
-concorrência restantes da seção 13; (4) observabilidade básica; (5)
-`README.md` + `ARCHITECTURE.md` por último, quando há decisões reais
-tomadas para documentar (não antes).
+**Ordem sugerida a partir daqui:** (1) consumer SQS reusando o mesmo
+`ProcessWagerTransactionUseCase` (exigência explícita da seção 10) +
+deduplicação por inbox; (2) workers de outbox e de reprocessamento de
+PENDING_REFERENCE; (3) endpoint de reconciliação; (4) os testes de
+concorrência restantes da seção 13 (agora possíveis de verdade contra HTTP
+real, com 3+ instâncias); (5) observabilidade básica; (6) `README.md` +
+`ARCHITECTURE.md` por último, quando há decisões reais tomadas para
+documentar (não antes).
