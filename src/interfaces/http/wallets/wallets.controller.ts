@@ -10,6 +10,7 @@ import type { WalletRepositoryPort } from '../../../application/ports/wallet-rep
 import { WALLET_LEDGER_ENTRY_REPOSITORY } from '../../../application/ports/wallet-ledger-entry-repository.port';
 import type { WalletLedgerEntryRepositoryPort } from '../../../application/ports/wallet-ledger-entry-repository.port';
 import { OpenWalletUseCase } from '../../../application/use-cases/open-wallet.use-case';
+import { ReconcileWalletResult, ReconcileWalletUseCase } from '../../../application/use-cases/reconcile-wallet.use-case';
 import { OpenWalletRequestDto } from './dto/open-wallet-request.dto';
 import { LedgerQueryDto } from './dto/ledger-query.dto';
 import { decodeLedgerCursor, encodeLedgerCursor } from './ledger-cursor.util';
@@ -42,6 +43,7 @@ const DEFAULT_LEDGER_PAGE_SIZE = 50;
 export class WalletsController {
   constructor(
     private readonly openWalletUseCase: OpenWalletUseCase,
+    private readonly reconcileWalletUseCase: ReconcileWalletUseCase,
     @Inject(WALLET_REPOSITORY) private readonly walletRepository: WalletRepositoryPort,
     @Inject(WALLET_LEDGER_ENTRY_REPOSITORY)
     private readonly ledgerRepository: WalletLedgerEntryRepositoryPort,
@@ -120,6 +122,18 @@ export class WalletsController {
       })),
       nextCursor,
     };
+  }
+
+  @Post(':walletId/reconciliation')
+  async reconcile(@Param('walletId') walletId: string): Promise<ReconcileWalletResult> {
+    const result = await this.reconcileWalletUseCase.execute(walletId);
+    if (!result) {
+      throw new NotFoundException({
+        failureCode: FailureCode.WalletNotFound,
+        message: `Wallet "${walletId}" not found`,
+      });
+    }
+    return result;
   }
 
   private toWalletResponse(wallet: { id: string; playerId: string; balance: Money; version: number }): WalletResponseDto {

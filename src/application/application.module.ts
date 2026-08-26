@@ -2,8 +2,9 @@ import { Module } from '@nestjs/common';
 import { PersistenceModule } from '../infrastructure/persistence/persistence.module';
 import { ProcessWagerTransactionUseCase } from './use-cases/process-wager-transaction.use-case';
 import { OpenWalletUseCase } from './use-cases/open-wallet.use-case';
+import { ReconcileWalletUseCase } from './use-cases/reconcile-wallet.use-case';
 
-const USE_CASES = [ProcessWagerTransactionUseCase, OpenWalletUseCase];
+const USE_CASES = [ProcessWagerTransactionUseCase, OpenWalletUseCase, ReconcileWalletUseCase];
 
 @Module({
   imports: [PersistenceModule],
