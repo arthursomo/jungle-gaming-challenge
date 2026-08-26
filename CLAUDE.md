@@ -304,7 +304,44 @@ requisição HTTP de verdade): o handler de `POST /wagering/transactions`
 saía com o 201 padrão do Nest para POST em vez do 200 pretendido —
 corrigido com `@HttpCode(HttpStatus.OK)` explícito.
 
-### Testes de integração — 21 passando, contra Postgres real
+### Consumer SQS — `wager-transactions.fifo` (concluído, seção 10)
+`src/infrastructure/messaging/wager-transactions.consumer.ts` — reusa o
+MESMO `ProcessWagerTransactionUseCase` da entrada HTTP (exigência explícita
+da seção 10). Dedup em duas camadas: inbox por `(consumerName, messageId de
+NEGÓCIO — não o MessageId de transporte do SQS)`, mais o `idempotencyKey` já
+garantido pelo use case. Erro de parsing/`DomainError` → DLQ direto (não
+espera os 5 reenvios naturais); qualquer outro erro → não faz ack, deixa o
+`RedrivePolicy` da fila (`maxReceiveCount=5`, já provisionado pelo script de
+init do LocalStack) resolver sozinho — não reimplementamos contagem de
+tentativas. `app.enableShutdownHooks()` + `OnApplicationShutdown` param de
+pegar lotes novos e esperam o lote atual terminar.
+
+Dois bugs reais só apareceram rodando isso de verdade contra o LocalStack
+(nenhum dos dois é pego por `tsc` nem por um teste com mock):
+1. Fora de uma requisição HTTP não existe `RequestContext` (o middleware que
+   `MikroOrmModule.forRoot()` registra só cobre rotas HTTP) — a
+   `EntityManager` injetada recusava qualquer operação com `ValidationError:
+   Using global EntityManager instance methods... is disallowed`. Corrigido
+   envolvendo o tratamento de cada mensagem em `RequestContext.create(this.em,
+   ...)`.
+2. Um `AbortController` para cancelar o long poll no shutdown (evitar até 20s
+   de espera) corrompia algo na camada HTTP do Node/AWS-SDK: depois de UM
+   abort, todo `ReceiveMessageCommand` seguinte no mesmo processo — mesmo de
+   um `SQSClient` novo — parava de receber mensagens, sem erro nenhum.
+   Reproduzido de forma consistente com um teste real subindo múltiplos
+   consumers. Em vez de perseguir um bug de SDK, abandonamos o abort e
+   reduzimos o long poll pra 5s — pior caso de shutdown vira 5s (era até
+   20s), folgado em qualquer grace period de orquestrador (Kubernetes usa
+   30s por padrão). Confirmado na prática: `docker compose stop app` levou
+   2.1s de ponta a ponta, log mostrando `signal=SIGTERM`.
+
+3 testes de integração próprios (BET válida processada, redelivery do mesmo
+messageId não duplica o débito, mensagem malformada vai direto pra DLQ) —
+cada um isolado dando `PurgeQueueCommand` nas duas filas no `beforeEach`
+(mesma fila real é compartilhada entre testes; não existe "TRUNCATE" pra
+SQS).
+
+### Testes de integração — 24 passando, contra Postgres real
 - `wallet-repository.concurrency.spec.ts`: cenário obrigatório da seção 8
   (duas apostas de 80 contra saldo de 100, concorrência real) + wallets
   diferentes não se bloqueiam.
@@ -324,6 +361,8 @@ corrigido com `@HttpCode(HttpStatus.OK)` explícito.
 - `wallet-ledger-entry-repository.pagination.spec.ts` (3 testes): seek
   pagination por cursor sem pular/repetir linhas, primeira página sem
   cursor, default de `limit`.
+- `wager-transactions.consumer.spec.ts` (3 testes): ver seção do consumer
+  SQS acima.
 
 ### Docker / infraestrutura local
 `docker-compose.yml`, `Dockerfile`, script de init do LocalStack — validados
@@ -340,24 +379,27 @@ ficam `healthy`. Essa primeira execução real encontrou e corrigiu 2 bugs que
    serviço nunca ficava `healthy`, o que travaria pra sempre os serviços
    `app*` (que têm `depends_on: localstack: condition: service_healthy`).
 
-Os serviços `app`/`app-2`/`app-3` continuam não testáveis: dependem de
-`src/main.ts`, que ainda não existe (ver "Ainda não existe" abaixo).
+Os serviços `app`/`app-2`/`app-3` **agora buildam e sobem** (`docker compose
+up app --build`) — `src/main.ts` existe desde a sessão em que a API HTTP foi
+implementada. Testado de ponta a ponta: build limpo, `GET /health/ready`
+respondendo via a porta mapeada, e `docker compose stop app` confirmando
+shutdown gracioso real (SIGTERM de verdade, container Linux) em 2.1s.
 
 ### Camada de aplicação — use case `ProcessWagerTransaction` (concluído)
 `src/application/use-cases/process-wager-transaction.use-case.ts` — ver
-seção 5 para o design completo. `tsc --noEmit` limpo, 14 testes de
+seção 5 para o design completo. `tsc --noEmit` limpo, 10 testes de
 integração próprios passando (`test/integration/process-wager-transaction.use-case.spec.ts`,
 rodados duas vezes) cobrindo BET (sucesso/saldo insuficiente), LOSS, REFUND
 (feliz/pending-reference/já-revertida), idempotência (replay/conflito) e
 validação de wallet (not-found/player-mismatch).
 
 ### Ainda não existe
-- Consumer SQS (deduplicação por inbox, ack só após commit, distinção
-  negócio/transitório/permanente, DLQ, graceful shutdown em SIGTERM — seção
-  10) e os workers (outbox publisher — seção 11 — e reprocessamento de
-  PENDING_REFERENCE — seção 7.1). Nenhum cliente SQS foi criado ainda; o
-  indicador de `/health/ready` só checa Postgres por enquanto (ver
-  `HealthController`).
+- Workers de outbox (publicação dos eventos da tabela `outbox_messages` pra
+  fila `integration-events.fifo`, seção 11) e de reprocessamento de
+  PENDING_REFERENCE (seção 7.1). O cliente SQS já existe
+  (`src/infrastructure/messaging/sqs-client.provider.ts`), reaproveitável
+  por esses dois workers. O indicador de `/health/ready` só checa Postgres
+  por enquanto (ver `HealthController`) — falta um indicador de SQS/LocalStack.
 - Endpoint de reconciliação (`POST /wallets/:walletId/reconciliation`,
   seção 9) — recalcular saldo a partir do ledger e comparar com o saldo
   armazenado.
@@ -574,6 +616,41 @@ chamar `transactional()`. Isso importa especialmente aqui porque `main.ts`
 `clear: true`, o use case dependeria inteiramente desse middleware futuro
 para ter correção sob concorrência real (seção 8 do desafio).
 
+### 6.9 Fora de uma requisição HTTP, use `RequestContext.create()` explicitamente
+
+`MikroOrmModule.forRoot()` registra o middleware de `RequestContext`
+automaticamente (lição em "Camada de interface HTTP", seção 3) — mas isso
+só cobre rotas HTTP de verdade, atendidas pelo pipeline do Nest. Qualquer
+código que roda FORA disso (um worker, um consumer de fila) e injeta a
+`EntityManager` via DI cai de volta na instância raiz/global, que o MikroORM
+v6 recusa usar diretamente: `ValidationError: Using global EntityManager
+instance methods for context specific actions is disallowed`. A correção é
+envolver cada unidade de trabalho independente em
+`RequestContext.create(em, callback)` manualmente — é literalmente o que o
+middleware HTTP faz por baixo dos panos, por requisição. Ver
+`wager-transactions.consumer.ts`, um `RequestContext.create()` por mensagem
+processada.
+
+### 6.10 `AbortController` num `SQSClient.send()` pode corromper requests seguintes no mesmo processo
+
+Ao tentar cancelar um `ReceiveMessageCommand` de long polling em andamento
+(pra não travar o shutdown gracioso por até 20s), passar `{ abortSignal }`
+funcionou para ABORTAR aquela chamada — mas depois de UM abort, TODO
+`ReceiveMessageCommand` seguinte no mesmo processo Node parou de devolver
+mensagens, silenciosamente (sem erro, sem timeout, só nunca resolvia com
+algo). Isso persistiu mesmo criando um `SQSClient` novo a cada tentativa e
+chamando `.destroy()` no client abortado — indício de um problema na camada
+HTTP compartilhada do Node (agent/socket keep-alive), não algo isolado ao
+client. Só foi possível confirmar isso com um TESTE REAL (`bun test`
+subindo múltiplos consumers em sequência no mesmo processo, não um mock).
+Em vez de perseguir uma causa raiz numa dependência de terceiros, a correção
+foi trocar de estratégia: abandonar o cancelamento via abort e reduzir
+`WaitTimeSeconds` do long poll para 5s — aceitável (Kubernetes usa grace
+period de 30s por padrão) e comprovadamente resolve o problema. Lição geral:
+quando um mecanismo "correto no papel" produz um bug sem explicação
+aparente numa dependência de terceiros, vale trocar de abordagem em vez de
+insistir em depurar a fundo — especialmente sob timebox.
+
 ---
 
 ## 7. Como rodar localmente
@@ -643,18 +720,18 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 
 | Bloco | Pontos | Status |
 |---|---|---|
-| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio, infra, os 2 use cases e a API HTTP (wallets + wagering) prontos, testados e verificados via HTTP real; faltam o consumer SQS e os workers (outbox publisher, reprocessamento de PENDING_REFERENCE) |
-| Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina (controllers não têm regra de negócio) |
-| Testes | 10 | 80 unit + 21 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação); faltam os testes de concorrência restantes da seção 13 |
+| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio, infra, os 2 use cases, a API HTTP (wallets + wagering) e o consumer SQS prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app`); faltam os workers (outbox publisher, reprocessamento de PENDING_REFERENCE) |
+| Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina (controllers não têm regra de negócio), consumer SQS também fino (só orquestração de mensageria) |
+| Testes | 10 | 80 unit + 24 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação + 3 do consumer SQS); faltam os testes de concorrência restantes da seção 13 |
 | Observabilidade | 5 | Não iniciado |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** (1) consumer SQS reusando o mesmo
-`ProcessWagerTransactionUseCase` (exigência explícita da seção 10) +
-deduplicação por inbox; (2) workers de outbox e de reprocessamento de
-PENDING_REFERENCE; (3) endpoint de reconciliação; (4) os testes de
-concorrência restantes da seção 13 (agora possíveis de verdade contra HTTP
-real, com 3+ instâncias); (5) observabilidade básica; (6) `README.md` +
-`ARCHITECTURE.md` por último, quando há decisões reais tomadas para
-documentar (não antes).
+**Ordem sugerida a partir daqui:** (1) workers de outbox (publicação pra
+`integration-events.fifo`) e de reprocessamento de PENDING_REFERENCE,
+reaproveitando o `SqsClientProvider` já existente; (2) endpoint de
+reconciliação; (3) os testes de concorrência restantes da seção 13 (agora
+possíveis de verdade contra HTTP real, com 3+ instâncias — o `docker-compose.yml`
+já tem `app`/`app-2`/`app-3` prontos para isso); (4) observabilidade básica;
+(5) `README.md` + `ARCHITECTURE.md` por último, quando há decisões reais
+tomadas para documentar (não antes).
