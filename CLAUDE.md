@@ -277,18 +277,32 @@ transação é sempre quem chama (futuramente, o use case).
   atômico) — a lógica que o use case real vai formalizar.
 
 ### Docker / infraestrutura local
-`docker-compose.yml`, `Dockerfile`, script de init do LocalStack — escritos
-e validados sintaticamente (YAML parseado com Python), mas **nunca rodados
-de ponta a ponta**, porque o sandbox onde este trabalho foi feito não tinha
-Docker disponível (Postgres foi instalado via `apt` diretamente no sandbox
-para poder testar migrations/repositórios contra banco real — ver seção 7).
-**Primeira coisa a fazer no ambiente com Docker: `docker compose up` e
-confirmar que sobe limpo.**
+`docker-compose.yml`, `Dockerfile`, script de init do LocalStack — validados
+de ponta a ponta numa sessão posterior, já com Docker Desktop disponível.
+`docker compose up postgres localstack migrate` sobe limpo: `migrate` sai
+com código 0 depois de aplicar as 6 migrations, `postgres` e `localstack`
+ficam `healthy`. Essa primeira execução real encontrou e corrigiu 2 bugs que
+`tsc`/`bun test` não podiam pegar (nenhum dos dois exercita Docker):
+1. `Dockerfile` não copiava `scripts/` para a imagem de runtime — o serviço
+   `migrate` (`bun run scripts/migrate.ts up`) falhava com "Module not
+   found". Corrigido com `COPY scripts ./scripts`.
+2. O healthcheck do `localstack` grepava `"sqs": "available"`, mas o
+   LocalStack 3.8.1 reporta `"sqs": "running"` em `/_localstack/health` — o
+   serviço nunca ficava `healthy`, o que travaria pra sempre os serviços
+   `app*` (que têm `depends_on: localstack: condition: service_healthy`).
+
+Os serviços `app`/`app-2`/`app-3` continuam não testáveis: dependem de
+`src/main.ts`, que ainda não existe (ver "Ainda não existe" abaixo).
+
+### Camada de aplicação — use case `ProcessWagerTransaction` (concluído)
+`src/application/use-cases/process-wager-transaction.use-case.ts` — ver
+seção 5 para o design completo. `tsc --noEmit` limpo, 14 testes de
+integração próprios passando (`test/integration/process-wager-transaction.use-case.spec.ts`,
+rodados duas vezes) cobrindo BET (sucesso/saldo insuficiente), LOSS, REFUND
+(feliz/pending-reference/já-revertida), idempotência (replay/conflito) e
+validação de wallet (not-found/player-mismatch).
 
 ### Ainda não existe
-- Camada de aplicação (use cases) — ver seção 5, é o próximo passo, já
-  começado (port `findAppliedReversal` adicionado, use case ainda não
-  escrito).
 - Controllers HTTP, consumer SQS, workers (outbox publisher, reprocessamento
   de PENDING_REFERENCE), `src/main.ts` (bootstrap NestJS).
 - Testes de concorrência da seção 13 que ainda faltam: 50 requisições
@@ -331,19 +345,11 @@ produção — não é algo que o provedor externo possa causar).
 
 ---
 
-## 5. Trabalho em andamento — o use case `ProcessWagerTransaction`
+## 5. O use case `ProcessWagerTransaction` (concluído)
 
-Isto é o **coração do sistema** e o próximo passo imediato. Estado exato
-neste momento:
-
-**Já feito:** `WagerTransactionRepositoryPort.findAppliedReversal(em,
-referenceTransactionId, kind)` foi adicionado (port + implementação) — serve
-pra checar a regra 4 da seção 7 ("uma referência não pode ser revertida duas
-vezes pelo mesmo tipo de operação"). `tsc` limpo, suíte inteira passando
-depois dessa adição.
-
-**Ainda não escrito:** o use case em si. O design (discutido mas não
-implementado ainda) segue este algoritmo:
+Este é o **coração do sistema** — implementado em
+`src/application/use-cases/process-wager-transaction.use-case.ts`. O
+algoritmo abaixo é exatamente o que está no código (não um rascunho):
 
 1. **Fast path de idempotência** (fora de transação): computar `payloadHash`
    a partir do subconjunto de campos de negócio do comando
@@ -390,13 +396,25 @@ implementado ainda) segue este algoritmo:
    (agora a linha da outra requisição já deve estar visível) fora de uma
    nova transação.
 
-Ainda faltam decidir/implementar: o tipo de retorno exato do use case (um
-discriminated union cobrindo `processed | rejected | pendingReference |
+O tipo de retorno é o discriminated union `ProcessWagerTransactionResult`
+(campo `outcome`, não `kind` — esse nome já é o do enum `WagerTransactionKind`
+em outro lugar do domínio): `processed | rejected | pendingReference |
 idempotentReplay | idempotencyConflict | walletNotFound |
-walletPlayerMismatch` é o rascunho mais recente), o `Command` de entrada, e
-os testes (pelo menos: BET com sucesso, BET sem saldo, REFUND feliz,
-REFUND com referência ausente → PENDING_REFERENCE, replay idempotente,
-conflito de idempotência).
+walletPlayerMismatch`. `ProcessWagerTransactionCommand` é o tipo de entrada;
+seu campo `kind` usa `ExternallySubmittableWagerTransactionKind`
+(`Exclude<WagerTransactionKind, WagerTransactionKind.Opening>`) — ilegal por
+construção em vez de uma checagem de runtime a mais, já que `create()`
+também recusaria OPENING.
+
+`em.transactional()` é chamado com `{ clear: true }` — necessário porque o
+use case injeta a `EntityManager` RAIZ (não existe `main.ts`/middleware
+`RequestContext` ainda); a própria doc do `transactional()` no código-fonte
+do MikroORM avisa que reusar uma EM raiz em transações concorrentes precisa
+dessa opção para isolamento real.
+
+Ainda por fazer, fora do escopo deste use case: os controllers HTTP e o
+consumer SQS que vão *chamá-lo* (seção 10 do desafio exige que os dois
+reusem o mesmo use case), e os workers de outbox/reprocessamento.
 
 ---
 
@@ -470,6 +488,35 @@ mesmo hábito: quando o comportamento de uma lib não é óbvio, leia o
 `.js`/`.d.ts` relevante em `node_modules` antes de escrever código que
 depende dele.
 
+### 6.7 `emitDecoratorMetadata` + interface + `@Inject()` quebra em runtime, não em `tsc`
+
+Um parâmetro de construtor tipado com uma interface de domínio (ex.: um
+Port) e decorado com `@Inject(TOKEN)` (padrão NestJS) precisa que essa
+interface seja importada com `import type`, nunca um `import` comum — mesmo
+quando ela só é usada em posição de tipo. Com `emitDecoratorMetadata: true`
+(tsconfig), o transpilador do Bun tenta manter uma referência de runtime
+para `design:paramtypes`; para uma interface (que não existe em runtime),
+isso deixa no JS emitido um `import` que referencia um export que nunca
+existiu, e quebra com `SyntaxError: Export named '...Port' not found` ao
+carregar o módulo. **`tsc --noEmit` não pega isso** — só type-checa, não
+reproduz a transpilação real do Bun. Só apareceu rodando `bun test` de
+verdade. Ver `process-wager-transaction.use-case.ts` para o padrão correto
+(um `import type { XPort } from ...` separado do `import { X_TOKEN } from ...`
+do mesmo arquivo).
+
+### 6.8 `em.transactional()` sobre uma `EntityManager` raiz precisa de `{ clear: true }`
+
+A própria doc-comment de `EntityManager.transactional()` no código-fonte do
+MikroORM (`node_modules/@mikro-orm/core/EntityManager.js`) tem uma
+"Concurrency note" explícita: reutilizar uma instância raiz de
+`EntityManager` (o que a injeção de DI do NestJS dá, como singleton) em
+transações concorrentes não tem isolamento garantido sem `{ clear: true }`
+— é a alternativa oficialmente documentada a forkar manualmente antes de
+chamar `transactional()`. Isso importa especialmente aqui porque `main.ts`
+(e o middleware `RequestContext` que ele registraria) ainda não existe — sem
+`clear: true`, o use case dependeria inteiramente desse middleware futuro
+para ter correção sob concorrência real (seção 8 do desafio).
+
 ---
 
 ## 7. Como rodar localmente
@@ -515,24 +562,27 @@ DATABASE_URL=postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_
   bun test test/integration
 ```
 
+O projeto virou um repositório git numa sessão posterior (`git init` +
+commits granulares a partir daí) — não veio versionado desde o começo, o
+commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
+
 ---
 
 ## 8. Prioridades (do plano original, baseado na tabela de pontos da seção 14)
 
 | Bloco | Pontos | Status |
 |---|---|---|
-| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio e infra prontos; use case (o que realmente exercita tudo isso) é o próximo passo |
+| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio, infra e o use case `ProcessWagerTransaction` prontos e testados; faltam os controllers HTTP, o consumer SQS e os workers que o expõem de verdade |
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM |
-| Testes | 10 | 79 unit + 4 integração reais; faltam os testes de concorrência restantes da seção 13 |
+| Testes | 10 | 79 unit + 14 integração reais (4 de repositório/fluxo + 10 do use case); faltam os testes de concorrência restantes da seção 13 |
 | Observabilidade | 5 | Não iniciado |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
 | Autenticação | 0 | Decisão tomada: não implementar, documentar a decisão quando `ARCHITECTURE.md` existir |
 
-**Ordem sugerida a partir daqui:** (1) terminar o use case
-`ProcessWagerTransaction` com testes reais cobrindo os principais caminhos;
-(2) controllers HTTP + consumer SQS reusando o mesmo use case (exigência
-explícita da seção 10: "reutilizar o mesmo use case da entrada HTTP"); (3)
-workers de outbox e de reprocessamento de PENDING_REFERENCE; (4) os testes
-de concorrência restantes da seção 13; (5) observabilidade básica; (6)
+**Ordem sugerida a partir daqui:** (1) controllers HTTP + consumer SQS
+reusando o `ProcessWagerTransaction` já pronto (exigência explícita da
+seção 10: "reutilizar o mesmo use case da entrada HTTP"); (2) workers de
+outbox e de reprocessamento de PENDING_REFERENCE; (3) os testes de
+concorrência restantes da seção 13; (4) observabilidade básica; (5)
 `README.md` + `ARCHITECTURE.md` por último, quando há decisões reais
 tomadas para documentar (não antes).
