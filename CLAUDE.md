@@ -341,7 +341,7 @@ cada um isolado dando `PurgeQueueCommand` nas duas filas no `beforeEach`
 (mesma fila real é compartilhada entre testes; não existe "TRUNCATE" pra
 SQS).
 
-### Testes de integração — 24 passando, contra Postgres real
+### Testes de integração — 28 passando, contra Postgres real
 - `wallet-repository.concurrency.spec.ts`: cenário obrigatório da seção 8
   (duas apostas de 80 contra saldo de 100, concorrência real) + wallets
   diferentes não se bloqueiam.
@@ -363,6 +363,13 @@ SQS).
   cursor, default de `limit`.
 - `wager-transactions.consumer.spec.ts` (3 testes): ver seção do consumer
   SQS acima.
+- `outbox-publisher.worker.spec.ts` (2 testes): publica e marca publicada,
+  não republica uma mensagem já publicada. Trunca `outbox_messages` via
+  conexão de admin no `beforeAll` (lição 6.3) — sem isso, o worker reivindica
+  também o backlog deixado por outros arquivos de teste.
+- `pending-reference-reprocessor.worker.spec.ts` (2 testes): resolve uma
+  REFUND presa assim que a referência passa a existir, rejeita com
+  `REFERENCE_NOT_FOUND` depois do TTL.
 
 ### Docker / infraestrutura local
 `docker-compose.yml`, `Dockerfile`, script de init do LocalStack — validados
@@ -393,13 +400,55 @@ rodados duas vezes) cobrindo BET (sucesso/saldo insuficiente), LOSS, REFUND
 (feliz/pending-reference/já-revertida), idempotência (replay/conflito) e
 validação de wallet (not-found/player-mismatch).
 
+### Workers de background — outbox publisher + PENDING_REFERENCE (concluídos)
+`src/infrastructure/workers/outbox-publisher.worker.ts` (seção 11) e
+`pending-reference-reprocessor.worker.ts` (seção 7.1). Os dois seguem o
+mesmo formato: uma instância por processo, loop de polling com sleep
+interrompível em passos de 500ms (não `AbortController` — ver lição 6.10),
+`RequestContext.create()` por ciclo (lição 6.9).
+
+- **Outbox publisher**: reivindica linhas devidas (`claimDue`,
+  `FOR UPDATE SKIP LOCKED`), publica em `integration-events.fifo` agrupado
+  por `aggregateId` (walletId, preserva ordem por wallet), marca publicada
+  ou agenda retry (backoff exponencial já modelado em `OutboxMessage`). Sem
+  DLQ nem limite de tentativas de propósito — diferente do consumer de
+  entrada, este evento é NOSSO; backoff pra sempre é a garantia certa, não
+  "desiste depois de N".
+- **Reprocessador de PENDING_REFERENCE**: reivindica transações mais velhas
+  que 30s (backoff), tenta resolver de novo, rejeita com
+  `REFERENCE_NOT_FOUND` depois de 15 minutos (TTL, não contagem de
+  tentativas — seção 7.1 permite qualquer um dos dois; TTL evita precisar de
+  uma coluna nova, `createdAt` já existe). Exigiu extrair a lógica de
+  resolução de referência + aplicação de saldo do
+  `ProcessWagerTransactionUseCase` para um método compartilhado
+  (`resolveAndApply`), chamado tanto por `execute()` (transação nova) quanto
+  por `retryPendingReference()` (transação existente, reusa o `trxEm` já
+  aberto pelo worker — abrir uma transação própria aqui deadlockaria contra
+  o lock que o `claimDuePendingReferences` do worker já segura).
+
+Verificado subindo o app de verdade: os dois workers convergiram sozinhos um
+backlog real de linhas velhas acumuladas de testes manuais anteriores nesta
+sessão. `docker compose stop app` com os 3 componentes de fundo rodando
+(consumer SQS + 2 workers) — shutdown em 1.55s.
+
+### Health check de SQS + bug real corrigido no filtro de exceção
+`SqsHealthIndicator` (`src/interfaces/http/health/sqs.health-indicator.ts`)
+fecha a lacuna que faltava em `/health/ready` (só Postgres antes). Dois bugs
+reais achados derrubando o LocalStack de propósito e testando, não por
+inspeção:
+1. Devolver `getStatus(key, false, ...)` sem LANÇAR não é suficiente —
+   `HealthCheckService.check()` do Terminus só reconhece falha via
+   `HealthCheckError` lançado; sem isso, `/health/ready` respondia 200 "ok"
+   com o SQS silenciosamente marcado "down" dentro do corpo.
+2. Depois de corrigir isso, o `HttpExceptionFilter` global (que normaliza
+   toda resposta de erro pro envelope `{failureCode, message}`) reduzia o
+   corpo estruturado do Terminus (`{status, info, error, details}` — qual
+   indicador falhou e por quê) pra um `HTTP_503` genérico. Certo pra erros
+   de API de negócio, ativamente ruim pra quem depende do corpo de um health
+   check pra diagnosticar o quê está fora do ar. Corrigido reconhecendo o
+   formato do Terminus e deixando passar sem reembrulhar.
+
 ### Ainda não existe
-- Workers de outbox (publicação dos eventos da tabela `outbox_messages` pra
-  fila `integration-events.fifo`, seção 11) e de reprocessamento de
-  PENDING_REFERENCE (seção 7.1). O cliente SQS já existe
-  (`src/infrastructure/messaging/sqs-client.provider.ts`), reaproveitável
-  por esses dois workers. O indicador de `/health/ready` só checa Postgres
-  por enquanto (ver `HealthController`) — falta um indicador de SQS/LocalStack.
 - Endpoint de reconciliação (`POST /wallets/:walletId/reconciliation`,
   seção 9) — recalcular saldo a partir do ledger e comparar com o saldo
   armazenado.
@@ -407,8 +456,11 @@ validação de wallet (not-found/player-mismatch).
   idênticas em paralelo, ≥3 instâncias reais, worker morto entre commit e
   ack, ROLLBACK/REFUND antes da referência, reinício com prova de
   consistência.
-- Observabilidade (logs estruturados, métricas), `README.md` de setup,
-  `ARCHITECTURE.md` de decisões.
+- Observabilidade além do que os logs estruturados do Nest já dão de
+  graça (logs de query do MikroORM, logs por evento nos workers/consumer) —
+  nenhuma métrica (Prometheus/`prom-client`, já uma dependência instalada
+  mas não usada) foi adicionada ainda. `README.md` de setup e
+  `ARCHITECTURE.md` de decisões também faltam.
 - Autenticação: **decisão já tomada** — não implementar (vale 0 pontos na
   seção 14 do desafio). `NoopAuthGuard` já existe e está registrado
   globalmente como ponto de extensão (`src/interfaces/http/auth/`);
@@ -651,6 +703,32 @@ quando um mecanismo "correto no papel" produz um bug sem explicação
 aparente numa dependência de terceiros, vale trocar de abordagem em vez de
 insistir em depurar a fundo — especialmente sob timebox.
 
+### 6.11 Indicador de health check do Terminus precisa LANÇAR `HealthCheckError`, não só devolver status "down"
+
+`HealthIndicator.getStatus(key, false, data)` devolve um objeto
+`{[key]: {status: 'down', ...data}}` — mas só devolver isso de um indicador
+NÃO é suficiente. `HealthCheckService.check()` (`health-check-executor.service.js`)
+só reconhece uma falha capturando um `HealthCheckError` LANÇADO; um retorno
+normal com `status: 'down'` dentro é tratado como sucesso do indicador. Sem
+lançar `throw new HealthCheckError(message, getStatus(key, false, data))`,
+`/health/ready` respondia HTTP 200 com `{"status":"ok", ...}` mesmo com um
+indicador genuinamente fora do ar — só descoberto derrubando o LocalStack de
+propósito e batendo no endpoint, não por inspeção do código.
+
+### 6.12 Um filtro de exceção global pode engolir o corpo estruturado de outra lib
+
+Depois de corrigir a lição 6.11, o `HttpExceptionFilter` global (que
+normaliza toda resposta de erro da API pro mesmo envelope
+`{failureCode, message}`, propositalmente — seção 9 exige consistência)
+reduzia o corpo rico que o Terminus gera pra um 503
+(`{status, info, error, details}`, com o motivo de cada indicador) pra um
+`HTTP_503` genérico sem detalhe nenhum. Um filtro `@Catch()` pega TUDO,
+inclusive respostas estruturadas de bibliotecas de terceiros que não devem
+ser reembrulhadas — a correção foi reconhecer explicitamente o formato do
+`HealthCheckResult` (`status`+`info`+`error`+`details` juntos) e deixá-lo
+passar sem alteração, em vez de assumir que "normalizar tudo" é sempre a
+escolha certa.
+
 ---
 
 ## 7. Como rodar localmente
@@ -720,18 +798,20 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 
 | Bloco | Pontos | Status |
 |---|---|---|
-| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | Domínio, infra, os 2 use cases, a API HTTP (wallets + wagering) e o consumer SQS prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app`); faltam os workers (outbox publisher, reprocessamento de PENDING_REFERENCE) |
-| Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina (controllers não têm regra de negócio), consumer SQS também fino (só orquestração de mensageria) |
-| Testes | 10 | 80 unit + 24 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação + 3 do consumer SQS); faltam os testes de concorrência restantes da seção 13 |
-| Observabilidade | 5 | Não iniciado |
+| Correção financeira + Concorrência + Idempotência + Mensageria | 70 | **Completo**: domínio, infra, os 2 use cases, a API HTTP (wallets + wagering), o consumer SQS e os 2 workers (outbox publisher, reprocessamento de PENDING_REFERENCE) prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app` com os 3 componentes de fundo rodando) |
+| Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
+| Testes | 10 | 80 unit + 28 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação + 3 do consumer SQS + 2 do outbox publisher + 2 do reprocessador); faltam os testes de concorrência restantes da seção 13 |
+| Observabilidade | 5 | Logs estruturados do Nest (query logs, eventos de negócio por outcome) já existem como efeito colateral; nenhuma métrica dedicada (`prom-client` instalado, não usado) |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** (1) workers de outbox (publicação pra
-`integration-events.fifo`) e de reprocessamento de PENDING_REFERENCE,
-reaproveitando o `SqsClientProvider` já existente; (2) endpoint de
-reconciliação; (3) os testes de concorrência restantes da seção 13 (agora
-possíveis de verdade contra HTTP real, com 3+ instâncias — o `docker-compose.yml`
-já tem `app`/`app-2`/`app-3` prontos para isso); (4) observabilidade básica;
-(5) `README.md` + `ARCHITECTURE.md` por último, quando há decisões reais
-tomadas para documentar (não antes).
+**Ordem sugerida a partir daqui:** (1) endpoint de reconciliação
+(`POST /wallets/:walletId/reconciliation`); (2) os testes de concorrência
+restantes da seção 13 (agora possíveis de verdade contra HTTP real, com 3+
+instâncias — o `docker-compose.yml` já tem `app`/`app-2`/`app-3` prontos
+para isso); (3) métricas básicas (`prom-client` já é dependência, só falta
+instrumentar); (4) `README.md` + `ARCHITECTURE.md` por último, quando há
+decisões reais tomadas para documentar (não antes) — nesse ponto o bloco de
+70 pontos já está completo, então o retorno marginal de mais tempo aí é
+menor do que fechar os blocos de testes/observabilidade/documentação que
+ainda têm gaps.
