@@ -1,0 +1,410 @@
+import { Inject, Injectable } from '@nestjs/common';
+import { EntityManager, UniqueConstraintViolationException } from '@mikro-orm/postgresql';
+import { Money } from '../../domain/money/money';
+import { LedgerDirection } from '../../domain/ledger/wallet-ledger-entry';
+import {
+  WagerTransaction,
+  WagerTransactionKind,
+  WagerTransactionStatus,
+} from '../../domain/wager-transaction/wager-transaction';
+import { FailureCode } from '../../domain/wager-transaction/failure-code';
+import {
+  computeCanonicalPayloadHash,
+  HashableWagerTransactionPayload,
+} from '../../domain/wager-transaction/payload-hash';
+import { InsufficientBalanceError, WalletCurrencyMismatchError } from '../../domain/wallet/wallet.errors';
+import { EventContext } from '../../domain/messaging/integration-event';
+import { OutboxMessage } from '../../domain/messaging/outbox-message';
+import {
+  WagerTransactionPendingReference,
+  WagerTransactionProcessed,
+  WagerTransactionRejected,
+  WalletBalanceChanged,
+} from '../../domain/messaging/events';
+// `import type` é obrigatório aqui, não estilo — com `emitDecoratorMetadata`
+// ativo (tsconfig), um parâmetro de construtor decorado (`@Inject(...)`)
+// precisa que o transpilador saiba, sem ambiguidade, que o TIPO da interface
+// não existe em runtime. Um `import` comum da interface, batendo com um
+// parâmetro decorado, faz o transpilador do Bun manter uma referência de
+// valor para `design:paramtypes` que nunca existiu (interfaces são apagadas
+// na compilação) — o import sobrevive no JS emitido e quebra com "Export
+// named '...Port' not found" ao rodar. Descoberto rodando `bun test` de
+// verdade, não por inspeção: `tsc --noEmit` não pega isso, porque só
+// type-checa, não reproduz a transpilação de runtime do Bun.
+import { WALLET_REPOSITORY } from '../ports/wallet-repository.port';
+import type { WalletRepositoryPort } from '../ports/wallet-repository.port';
+import { WAGER_TRANSACTION_REPOSITORY } from '../ports/wager-transaction-repository.port';
+import type { WagerTransactionRepositoryPort } from '../ports/wager-transaction-repository.port';
+import { WALLET_LEDGER_ENTRY_REPOSITORY } from '../ports/wallet-ledger-entry-repository.port';
+import type { WalletLedgerEntryRepositoryPort } from '../ports/wallet-ledger-entry-repository.port';
+import { OUTBOX_MESSAGE_REPOSITORY } from '../ports/outbox-message-repository.port';
+import type { OutboxMessageRepositoryPort } from '../ports/outbox-message-repository.port';
+
+/**
+ * OPENING é o único kind que `WagerTransaction.create()` recusa (ver
+ * `EXTERNALLY_SUBMITTABLE_KINDS`). Em vez de checar isso em runtime aqui
+ * também, restringimos o TIPO do comando — assim um controller HTTP ou
+ * consumer SQS que tentasse montar um comando com `kind: OPENING` nem
+ * compilaria. O `throw` dentro de `create()` continua existindo como defesa
+ * em profundidade (um bug real chegaria lá como erro não tratado, não como
+ * um resultado de rejeição de negócio — é exatamente esse o contrato: erro
+ * de programação do chamador, não algo que um provedor externo possa
+ * desencadear legitimamente).
+ */
+export type ExternallySubmittableWagerTransactionKind = Exclude<WagerTransactionKind, WagerTransactionKind.Opening>;
+
+export interface ProcessWagerTransactionCommand {
+  providerId: string;
+  externalTransactionId: string;
+  idempotencyKey: string;
+  playerId: string;
+  walletId: string;
+  roundId: string;
+  gameId: string;
+  kind: ExternallySubmittableWagerTransactionKind;
+  money: Money;
+  /**
+   * `string | undefined` explícito, não `?:` sozinho — o call site real (o
+   * controller/consumer) produz `undefined` de propósito via
+   * `kind === REFUND/ROLLBACK ? refId : undefined`, o mesmo padrão já
+   * documentado em `WagerTransaction.create()` e em `HashableWagerTransactionPayload`.
+   */
+  referenceExternalTransactionId?: string | undefined;
+  correlationId: string;
+  causationId?: string | undefined;
+}
+
+/**
+ * `outcome` (não `kind`, que já significa outra coisa em `WagerTransactionKind`
+ * neste domínio) discrimina os 7 desfechos possíveis do algoritmo da seção 5:
+ * os 3 primeiros persistem uma WagerTransaction nova; os 2 seguintes são
+ * caminhos de idempotência que não tocam o banco de novo; os 2 últimos são
+ * validação de wallet, anteriores a qualquer persistência.
+ */
+export type ProcessWagerTransactionResult =
+  | { outcome: 'processed'; transaction: WagerTransaction }
+  | { outcome: 'rejected'; transaction: WagerTransaction; failureCode: FailureCode }
+  | { outcome: 'pendingReference'; transaction: WagerTransaction }
+  | { outcome: 'idempotentReplay'; transaction: WagerTransaction }
+  | { outcome: 'idempotencyConflict'; idempotencyKey: string }
+  | { outcome: 'walletNotFound'; walletId: string }
+  | { outcome: 'walletPlayerMismatch'; walletId: string; playerId: string };
+
+function toHashablePayload(command: ProcessWagerTransactionCommand): HashableWagerTransactionPayload {
+  return {
+    providerId: command.providerId,
+    externalTransactionId: command.externalTransactionId,
+    playerId: command.playerId,
+    walletId: command.walletId,
+    roundId: command.roundId,
+    gameId: command.gameId,
+    kind: command.kind,
+    money: command.money.toJSON(),
+    referenceExternalTransactionId: command.referenceExternalTransactionId,
+  };
+}
+
+/**
+ * Caso de uso central do sistema (CLAUDE.md, seção 5) — o único lugar onde o
+ * fluxo HTTP e o consumer SQS convergem (seção 10 do desafio exige
+ * explicitamente reaproveitar o mesmo use case pelas duas entradas).
+ *
+ * Injeta a `EntityManager` raiz diretamente (mesmo padrão já usado pelos
+ * repositórios) e abre sua própria fronteira transacional via
+ * `em.transactional()` — nenhum repositório abre transação própria.
+ */
+@Injectable()
+export class ProcessWagerTransactionUseCase {
+  constructor(
+    private readonly em: EntityManager,
+    @Inject(WALLET_REPOSITORY) private readonly walletRepository: WalletRepositoryPort,
+    @Inject(WAGER_TRANSACTION_REPOSITORY)
+    private readonly wagerTransactionRepository: WagerTransactionRepositoryPort,
+    @Inject(WALLET_LEDGER_ENTRY_REPOSITORY)
+    private readonly ledgerRepository: WalletLedgerEntryRepositoryPort,
+    @Inject(OUTBOX_MESSAGE_REPOSITORY) private readonly outboxRepository: OutboxMessageRepositoryPort,
+  ) {}
+
+  async execute(command: ProcessWagerTransactionCommand): Promise<ProcessWagerTransactionResult> {
+    const payloadHash = computeCanonicalPayloadHash(toHashablePayload(command));
+
+    // Fast path (fora de transação): otimização, não a garantia real — evita
+    // travar a wallet à toa para um replay já conhecido. A garantia real é a
+    // constraint UNIQUE em idempotency_key, resolvida no catch abaixo.
+    const replay = await this.checkIdempotency(command.idempotencyKey, payloadHash);
+    if (replay) {
+      return replay;
+    }
+
+    try {
+      // `clear: true` é necessário porque injetamos a `EntityManager` RAIZ
+      // (compartilhada por todas as requisições, via DI singleton) em vez de
+      // um fork por requisição — o `main.ts` que registraria o middleware
+      // `RequestContext` do MikroORM ainda não existe. Sem isso, a doc do
+      // próprio `transactional()` (`EntityManager.js`) é explícita: chamadas
+      // concorrentes sobre a mesma instância raiz não têm isolamento
+      // garantido. `clear: true` é a alternativa oficialmente documentada a
+      // forkar manualmente — e evita repetir o problema da lição 6.2
+      // (`em.fork()` + `begin()/commit()` manual já produziu resultados
+      // inconsistentes numa investigação anterior deste projeto).
+      return await this.em.transactional(
+        (trxEm) => this.processWithinTransaction(trxEm, command, payloadHash),
+        { clear: true },
+      );
+    } catch (error) {
+      if (!(error instanceof UniqueConstraintViolationException)) {
+        throw error;
+      }
+
+      // A corrida real (seção 9): duas requisições concorrentes com a mesma
+      // idempotency_key (ou o mesmo par provider+externalTransactionId)
+      // chegam ambas ao INSERT; o Postgres deixa só uma passar. A transação
+      // perdedora já sofreu ROLLBACK automático (é assim que `transactional()`
+      // reage a uma exceção do callback) — refazemos a checagem de
+      // idempotência FORA de uma transação nova, porque agora a linha da
+      // vencedora já está commitada e visível.
+      const replayAfterRace = await this.checkIdempotency(command.idempotencyKey, payloadHash);
+      if (!replayAfterRace) {
+        // Violação de UNIQUE que não é a corrida esperada (outra constraint,
+        // bug real) — não temos um resultado de negócio para devolver.
+        throw error;
+      }
+      return replayAfterRace;
+    }
+  }
+
+  private async checkIdempotency(
+    idempotencyKey: string,
+    payloadHash: string,
+  ): Promise<ProcessWagerTransactionResult | null> {
+    const existing = await this.wagerTransactionRepository.findByIdempotencyKey(idempotencyKey);
+    if (!existing) {
+      return null;
+    }
+
+    return existing.matchesPayload(payloadHash)
+      ? { outcome: 'idempotentReplay', transaction: existing }
+      : { outcome: 'idempotencyConflict', idempotencyKey };
+  }
+
+  private async processWithinTransaction(
+    trxEm: EntityManager,
+    command: ProcessWagerTransactionCommand,
+    payloadHash: string,
+  ): Promise<ProcessWagerTransactionResult> {
+    const wallet = await this.walletRepository.findByIdForUpdate(trxEm, command.walletId);
+    if (!wallet) {
+      // Sem FK satisfeita não há como inserir a WagerTransaction mesmo — nem
+      // tentamos; retornamos antes de qualquer `create()`.
+      return { outcome: 'walletNotFound', walletId: command.walletId };
+    }
+    if (wallet.playerId !== command.playerId) {
+      return { outcome: 'walletPlayerMismatch', walletId: command.walletId, playerId: command.playerId };
+    }
+
+    const transaction = WagerTransaction.create({
+      providerId: command.providerId,
+      externalTransactionId: command.externalTransactionId,
+      idempotencyKey: command.idempotencyKey,
+      payloadHash,
+      walletId: command.walletId,
+      playerId: command.playerId,
+      roundId: command.roundId,
+      gameId: command.gameId,
+      kind: command.kind,
+      money: command.money,
+      referenceExternalTransactionId: command.referenceExternalTransactionId,
+    });
+
+    const eventContext: EventContext = {
+      correlationId: command.correlationId,
+      causationId: command.causationId,
+    };
+
+    // Definida somente quando a transação é REFUND/ROLLBACK e a referência
+    // foi encontrada e validada — permanece `undefined` para BET/WIN/LOSS
+    // (que não têm referência) e é lida via `reference?.id` mais abaixo.
+    let reference: WagerTransaction | undefined;
+
+    if (transaction.requiresReference()) {
+      // `create()` já garantiu que referenceExternalTransactionId existe
+      // para REFUND/ROLLBACK — o `!` reflete essa invariante, não uma aposta.
+      reference =
+        (await this.wagerTransactionRepository.findByProviderAndExternalId(
+          trxEm,
+          command.providerId,
+          command.referenceExternalTransactionId!,
+        )) ?? undefined;
+
+      if (!reference) {
+        return this.persistPendingReference(trxEm, transaction, eventContext);
+      }
+
+      const referenceFailure = await this.validateReference(trxEm, transaction, reference);
+      if (referenceFailure) {
+        return this.persistRejected(trxEm, transaction, referenceFailure, eventContext);
+      }
+    }
+
+    if (!transaction.affectsBalance()) {
+      // LOSS: só registra o resultado, nunca mexe em saldo nem gera ledger.
+      transaction.markProcessed(reference?.id);
+      await this.wagerTransactionRepository.save(trxEm, transaction);
+      await this.outboxRepository.insert(
+        trxEm,
+        OutboxMessage.enqueue(WagerTransactionProcessed.from(transaction, eventContext)),
+      );
+      return { outcome: 'processed', transaction };
+    }
+
+    let ledgerEntry;
+    try {
+      const direction = transaction.ledgerDirectionFor(reference);
+      ledgerEntry =
+        direction === LedgerDirection.Debit
+          ? wallet.debit(transaction.money, transaction.id)
+          : wallet.credit(transaction.money, transaction.id);
+    } catch (error) {
+      const failureCode = this.translateBalanceError(error, transaction.kind);
+      if (failureCode === null) {
+        throw error;
+      }
+      return this.persistRejected(trxEm, transaction, failureCode, eventContext);
+    }
+
+    transaction.markProcessed(reference?.id);
+
+    // Lição registrada no CLAUDE.md (6.1): sem `@ManyToOne` entre agregados
+    // (decisão 1.6 — referências são por ID puro), o MikroORM não tem como
+    // inferir que `WalletLedgerEntry.transactionId` aponta para esta
+    // WagerTransaction. As duas são linhas NOVAS no mesmo flush, e sem grafo
+    // de relação a ordem de INSERT não é garantida — isso já quebrou de
+    // verdade uma vez neste projeto. Flush explícito e separado da transação
+    // ANTES do lançamento de ledger evita a violação de FK.
+    await this.wagerTransactionRepository.save(trxEm, transaction);
+    await trxEm.flush();
+
+    // Wallet é um UPDATE (linha já existente, travada por findByIdForUpdate)
+    // — a lição 6.1 não se aplica a ela. WalletLedgerEntry e os 2 outbox
+    // podem ir no mesmo flush final (implícito, ao fim do callback de
+    // `transactional()`): outbox não declara FK para nada (seção 5, passo 6).
+    await this.walletRepository.save(trxEm, wallet);
+    await this.ledgerRepository.insert(trxEm, ledgerEntry);
+    await this.outboxRepository.insert(
+      trxEm,
+      OutboxMessage.enqueue(WagerTransactionProcessed.from(transaction, eventContext)),
+    );
+    await this.outboxRepository.insert(
+      trxEm,
+      OutboxMessage.enqueue(WalletBalanceChanged.from(wallet, ledgerEntry, eventContext)),
+    );
+
+    return { outcome: 'processed', transaction };
+  }
+
+  private async persistPendingReference(
+    trxEm: EntityManager,
+    transaction: WagerTransaction,
+    eventContext: EventContext,
+  ): Promise<ProcessWagerTransactionResult> {
+    transaction.markPendingReference();
+    await this.wagerTransactionRepository.save(trxEm, transaction);
+    await this.outboxRepository.insert(
+      trxEm,
+      OutboxMessage.enqueue(WagerTransactionPendingReference.from(transaction, eventContext)),
+    );
+    return { outcome: 'pendingReference', transaction };
+  }
+
+  private async persistRejected(
+    trxEm: EntityManager,
+    transaction: WagerTransaction,
+    failureCode: FailureCode,
+    eventContext: EventContext,
+  ): Promise<ProcessWagerTransactionResult> {
+    transaction.reject(failureCode);
+    await this.wagerTransactionRepository.save(trxEm, transaction);
+    await this.outboxRepository.insert(
+      trxEm,
+      OutboxMessage.enqueue(WagerTransactionRejected.from(transaction, eventContext)),
+    );
+    return { outcome: 'rejected', transaction, failureCode };
+  }
+
+  /**
+   * Traduz os dois erros de negócio que `Wallet.debit()/credit()` podem
+   * lançar para o FailureCode correto — só o use case sabe se está
+   * processando um BET (saldo insuficiente = jogador sem fundos) ou uma
+   * reversão (saldo insuficiente = saldo já mudou desde a operação original,
+   * regra 9 da seção 7 — código distinto de propósito). `null` sinaliza "não
+   * é um dos dois esperados, relance o erro original" (ex.: um bug real).
+   */
+  private translateBalanceError(error: unknown, kind: WagerTransactionKind): FailureCode | null {
+    if (error instanceof InsufficientBalanceError) {
+      return kind === WagerTransactionKind.Bet
+        ? FailureCode.InsufficientBalance
+        : FailureCode.ReversalWouldCauseNegativeBalance;
+    }
+    if (error instanceof WalletCurrencyMismatchError) {
+      return FailureCode.CurrencyMismatch;
+    }
+    return null;
+  }
+
+  /**
+   * Regras 2 a 5 da seção 7 do desafio, nesta ordem: contexto, kind
+   * permitido, referência revertível, ainda não revertida, valor igual.
+   */
+  private async validateReference(
+    trxEm: EntityManager,
+    transaction: WagerTransaction,
+    reference: WagerTransaction,
+  ): Promise<FailureCode | null> {
+    // Regra 2: mesmo player, wallet e rodada — providerId já é garantido pela
+    // própria query (findByProviderAndExternalId busca por providerId igual).
+    // Moeda não é checada à parte: walletId igual já garante moeda igual,
+    // porque uma Wallet tem exatamente uma moeda fixa (migration 0001,
+    // UNIQUE playerId+currency) — checar moeda de novo validaria algo que
+    // não pode divergir dado que a wallet já bateu.
+    if (
+      reference.walletId !== transaction.walletId ||
+      reference.playerId !== transaction.playerId ||
+      reference.roundId !== transaction.roundId
+    ) {
+      return FailureCode.ReferenceContextMismatch;
+    }
+
+    // Regra 3: REFUND só reverte BET; ROLLBACK reverte BET, WIN ou REFUND.
+    const allowedReferenceKinds: ReadonlySet<WagerTransactionKind> =
+      transaction.kind === WagerTransactionKind.Refund
+        ? new Set([WagerTransactionKind.Bet])
+        : new Set([WagerTransactionKind.Bet, WagerTransactionKind.Win, WagerTransactionKind.Refund]);
+    if (!allowedReferenceKinds.has(reference.kind)) {
+      return FailureCode.ReferenceKindNotAllowed;
+    }
+
+    if (reference.status !== WagerTransactionStatus.Processed) {
+      return FailureCode.ReferenceNotReversible;
+    }
+
+    // Regra 4: uma referência só pode ser revertida uma vez POR TIPO de
+    // operação. Checado dentro da mesma transação que já travou a wallet —
+    // sem lock próprio (comentário do port): a referência pertence à mesma
+    // wallet já travada, então já está serializada.
+    const alreadyReversed = await this.wagerTransactionRepository.findAppliedReversal(
+      trxEm,
+      reference.id,
+      transaction.kind,
+    );
+    if (alreadyReversed) {
+      return FailureCode.ReferenceAlreadyReversed;
+    }
+
+    // Regra 5: sem reversão parcial — o valor tem que ser exatamente igual.
+    if (!reference.money.equals(transaction.money)) {
+      return FailureCode.ReferenceAmountMismatch;
+    }
+
+    return null;
+  }
+}
