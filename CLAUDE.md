@@ -448,10 +448,18 @@ inspeção:
    check pra diagnosticar o quê está fora do ar. Corrigido reconhecendo o
    formato do Terminus e deixando passar sem reembrulhar.
 
+### Endpoint de reconciliação (concluído)
+`POST /wallets/:walletId/reconciliation` (seção 9) —
+`ReconcileWalletUseCase` recalcula o saldo percorrendo o ledger inteiro em
+páginas (mesmo cursor de seek pagination do `GET .../ledger`, não uma query
+sem limite) e compara com o saldo armazenado. Só leitura — divergências são
+logadas (nível erro) e relatadas na resposta, nunca corrigidas
+automaticamente (exigência explícita da seção 9). 4 testes de integração
+(`reconcile-wallet.use-case.spec.ts`): saldo consistente, divergência
+detectada com o sinal certo, wallet inexistente, sequência CREDIT/DEBIT
+somada corretamente.
+
 ### Ainda não existe
-- Endpoint de reconciliação (`POST /wallets/:walletId/reconciliation`,
-  seção 9) — recalcular saldo a partir do ledger e comparar com o saldo
-  armazenado.
 - Testes de concorrência da seção 13 que ainda faltam: 50 requisições
   idênticas em paralelo, ≥3 instâncias reais, worker morto entre commit e
   ack, ROLLBACK/REFUND antes da referência, reinício com prova de
@@ -800,17 +808,16 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 |---|---|---|
 | Correção financeira + Concorrência + Idempotência + Mensageria | 70 | **Completo**: domínio, infra, os 2 use cases, a API HTTP (wallets + wagering), o consumer SQS e os 2 workers (outbox publisher, reprocessamento de PENDING_REFERENCE) prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app` com os 3 componentes de fundo rodando) |
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
-| Testes | 10 | 80 unit + 28 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação + 3 do consumer SQS + 2 do outbox publisher + 2 do reprocessador); faltam os testes de concorrência restantes da seção 13 |
-| Observabilidade | 5 | Logs estruturados do Nest (query logs, eventos de negócio por outcome) já existem como efeito colateral; nenhuma métrica dedicada (`prom-client` instalado, não usado) |
+| Testes | 10 | 80 unit + 32 integração reais (4 de repositório/fluxo + 10 do use case principal + 4 do OpenWallet + 3 de paginação + 3 do consumer SQS + 2 do outbox publisher + 2 do reprocessador + 4 de reconciliação); faltam os testes de concorrência restantes da seção 13 |
+| Observabilidade | 5 | Logs estruturados do Nest (query logs, eventos de negócio por outcome, divergências de reconciliação) já existem como efeito colateral; nenhuma métrica dedicada (`prom-client` instalado, não usado) |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** (1) endpoint de reconciliação
-(`POST /wallets/:walletId/reconciliation`); (2) os testes de concorrência
-restantes da seção 13 (agora possíveis de verdade contra HTTP real, com 3+
-instâncias — o `docker-compose.yml` já tem `app`/`app-2`/`app-3` prontos
-para isso); (3) métricas básicas (`prom-client` já é dependência, só falta
-instrumentar); (4) `README.md` + `ARCHITECTURE.md` por último, quando há
+**Ordem sugerida a partir daqui:** (1) os testes de concorrência restantes
+da seção 13 (agora possíveis de verdade contra HTTP real, com 3+ instâncias
+— o `docker-compose.yml` já tem `app`/`app-2`/`app-3` prontos para isso);
+(2) métricas básicas (`prom-client` já é dependência, só falta
+instrumentar); (3) `README.md` + `ARCHITECTURE.md` por último, quando há
 decisões reais tomadas para documentar (não antes) — nesse ponto o bloco de
 70 pontos já está completo, então o retorno marginal de mais tempo aí é
 menor do que fechar os blocos de testes/observabilidade/documentação que
