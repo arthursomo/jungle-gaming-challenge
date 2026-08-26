@@ -1,5 +1,14 @@
 import { Controller, Get } from '@nestjs/common';
 import { HealthCheck, HealthCheckService, MikroOrmHealthIndicator } from '@nestjs/terminus';
+import { SqsHealthIndicator } from './sqs.health-indicator';
+
+function requireEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    throw new Error(`Missing required environment variable "${name}"`);
+  }
+  return value;
+}
 
 /**
  * Seção 9 do desafio: estes dois endpoints NÃO devem exigir autenticação —
@@ -12,6 +21,7 @@ export class HealthController {
   constructor(
     private readonly health: HealthCheckService,
     private readonly mikroOrmIndicator: MikroOrmHealthIndicator,
+    private readonly sqsIndicator: SqsHealthIndicator,
   ) {}
 
   /** "processo vivo" — de propósito, não consulta nada externo (Postgres/SQS): só confirma que o processo responde. */
@@ -21,15 +31,17 @@ export class HealthController {
   }
 
   /**
-   * "PostgreSQL e SQS alcançáveis". Por ora só Postgres — o indicador de
-   * SQS/LocalStack será adicionado quando o cliente SQS existir (a
-   * mensageria ainda não está implementada; ver "Ainda não existe" no
-   * CLAUDE.md). `@HealthCheck()` faz o `HealthCheckService` devolver 503
-   * automaticamente se qualquer indicador reportar `down`.
+   * "PostgreSQL e SQS alcançáveis" (seção 9). `@HealthCheck()` faz o
+   * `HealthCheckService` devolver 503 automaticamente se qualquer indicador
+   * reportar `down`.
    */
   @Get('ready')
   @HealthCheck()
   ready() {
-    return this.health.check([() => this.mikroOrmIndicator.pingCheck('database')]);
+    const wagerTransactionsQueueUrl = requireEnv('SQS_WAGER_TRANSACTIONS_QUEUE_URL');
+    return this.health.check([
+      () => this.mikroOrmIndicator.pingCheck('database'),
+      () => this.sqsIndicator.pingCheck('sqs', wagerTransactionsQueueUrl),
+    ]);
   }
 }

@@ -19,7 +19,7 @@ interface HttpErrorBody {
 
 /** Ver o comentário equivalente em `wallets.controller.ts` — evita depender de `@types/express` só por causa disto. */
 interface MinimalHttpResponse {
-  status(code: number): { json(body: HttpErrorBody): void };
+  status(code: number): { json(body: unknown): void };
 }
 
 /**
@@ -41,7 +41,7 @@ export class HttpExceptionFilter implements ExceptionFilter {
     response.status(status).json(body);
   }
 
-  private resolve(error: unknown): { status: number; body: HttpErrorBody } {
+  private resolve(error: unknown): { status: number; body: unknown } {
     if (error instanceof DomainError) {
       return { status: this.resolveDomainErrorStatus(error), body: { failureCode: error.code, message: error.message } };
     }
@@ -49,6 +49,17 @@ export class HttpExceptionFilter implements ExceptionFilter {
     if (error instanceof HttpException) {
       const status = error.getStatus();
       const payload = error.getResponse();
+
+      // `HealthCheckService.check()` (Terminus) lança `ServiceUnavailableException`
+      // com o próprio `HealthCheckResult` ({status, info, error, details}) como
+      // corpo — um formato estruturado por indicador (qual falhou: database,
+      // sqs, ...), útil pra quem monitora `/health/ready`. Reembrulhar isso no
+      // envelope `{failureCode, message}` do resto da API jogaria fora esse
+      // detalhe; descoberto derrubando o LocalStack de propósito e vendo a
+      // resposta virar um genérico "HTTP_503" sem dizer qual indicador falhou.
+      if (this.isHealthCheckResult(payload)) {
+        return { status, body: payload };
+      }
 
       // Um controller que já lançou `new ConflictException({ failureCode, message })`
       // (ver wallets.controller.ts) já está no formato certo — não reembrulha.
@@ -96,6 +107,14 @@ export class HttpExceptionFilter implements ExceptionFilter {
       return HttpStatus.UNPROCESSABLE_ENTITY;
     }
     return HttpStatus.INTERNAL_SERVER_ERROR;
+  }
+
+  private isHealthCheckResult(payload: unknown): boolean {
+    if (typeof payload !== 'object' || payload === null) {
+      return false;
+    }
+    const record = payload as Record<string, unknown>;
+    return 'status' in record && 'info' in record && 'error' in record && 'details' in record;
   }
 
   private isAlreadyNormalized(payload: unknown): payload is HttpErrorBody {
