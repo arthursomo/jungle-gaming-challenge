@@ -85,6 +85,16 @@ describe('WagerTransaction', () => {
       expect(tx.status).toBe(WagerTransactionStatus.Pending);
       expect(tx.requiresReference()).toBe(false);
     });
+
+    it('usa round/game internos fixos quando roundId/gameId são omitidos', () => {
+      const tx = WagerTransaction.createOpening({
+        walletId: 'wallet-1',
+        playerId: 'player-1',
+        money: brl('1000.00'),
+      });
+      expect(tx.roundId).toBe('internal-wallet-opening');
+      expect(tx.gameId).toBe('internal');
+    });
   });
 
   describe('transições de estado', () => {

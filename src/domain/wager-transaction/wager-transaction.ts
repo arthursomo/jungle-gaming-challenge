@@ -47,8 +47,15 @@ export interface CreateOpeningTransactionProps {
   id?: string;
   walletId: string;
   playerId: string;
-  roundId: string;
-  gameId: string;
+  /**
+   * Opcionais de propósito — a implementação usa `OPENING_ROUND_ID`/
+   * `OPENING_GAME_ID` quando omitidos (ver comentário acima da classe: "valor
+   * fixo, não configurável"). Só existem como parâmetro para permitir um
+   * valor customizado em teste; nenhum call site de produção deveria
+   * precisar informá-los.
+   */
+  roundId?: string;
+  gameId?: string;
   money: Money;
   now?: Date;
 }
