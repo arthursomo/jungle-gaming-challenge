@@ -7,5 +7,9 @@ import { WagerTransactionsConsumer } from './wager-transactions.consumer';
 @Module({
   imports: [ApplicationModule, PersistenceModule],
   providers: [SqsClientProvider, WagerTransactionsConsumer],
+  // `SqsClientProvider` exportado para o `WorkersModule` (outbox publisher)
+  // reaproveitar a mesma instância de `SQSClient`, em vez de criar uma
+  // segunda conexão redundante.
+  exports: [SqsClientProvider],
 })
 export class MessagingModule {}

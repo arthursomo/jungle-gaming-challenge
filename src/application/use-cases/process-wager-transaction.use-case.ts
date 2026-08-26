@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { EntityManager, UniqueConstraintViolationException } from '@mikro-orm/postgresql';
 import { Money } from '../../domain/money/money';
+import { Wallet } from '../../domain/wallet/wallet';
 import { LedgerDirection } from '../../domain/ledger/wallet-ledger-entry';
 import {
   WagerTransaction,
@@ -221,6 +222,54 @@ export class ProcessWagerTransactionUseCase {
       causationId: command.causationId,
     };
 
+    return this.resolveAndApply(trxEm, wallet, transaction, eventContext);
+  }
+
+  /**
+   * Reprocessamento de uma `WagerTransaction` já existente, em
+   * `PENDING_REFERENCE` (seção 7.1) — chamado pelo
+   * `PendingReferenceReprocessorWorker`, nunca pela entrada HTTP/SQS
+   * diretamente. Diferente de `execute()`, este método NÃO abre sua própria
+   * transação: o worker já reivindicou a linha via `claimDuePendingReferences`
+   * (`FOR UPDATE SKIP LOCKED`) dentro de uma transação própria, e precisa
+   * fazer a tentativa de resolução DENTRO dessa mesma transação — abrir uma
+   * segunda transação aqui (mesmo com `{ clear: true }`, que forka um
+   * contexto isolado) tentaria travar a MESMA linha já travada pelo worker
+   * numa conexão diferente, uma receita de deadlock (a transação externa
+   * nunca libera o lock até este método retornar; a interna ficaria esperando
+   * por ele indefinidamente).
+   *
+   * `expired` é decidido pelo worker (política de TTL/tentativas — seção 7.1
+   * deixa a critério de quem implementa), não por este use case: resolver
+   * referência não sabe, e não deveria saber, há quanto tempo ou quantas
+   * vezes já se tentou.
+   */
+  async retryPendingReference(
+    trxEm: EntityManager,
+    wallet: Wallet,
+    transaction: WagerTransaction,
+    eventContext: EventContext,
+    options: { expired: boolean },
+  ): Promise<ProcessWagerTransactionResult> {
+    if (options.expired) {
+      return this.persistRejected(trxEm, transaction, FailureCode.ReferenceNotFound, eventContext);
+    }
+    return this.resolveAndApply(trxEm, wallet, transaction, eventContext);
+  }
+
+  /**
+   * Núcleo compartilhado entre `execute()` (transação nova, recém-criada em
+   * memória) e `retryPendingReference()` (transação já existente, carregada
+   * do banco em `PENDING_REFERENCE`) — resolve referência quando aplicável
+   * (regras 2-5, seção 7) e aplica o efeito de saldo. A `wallet` já vem
+   * travada (`findByIdForUpdate`) pelo chamador nos dois casos.
+   */
+  private async resolveAndApply(
+    trxEm: EntityManager,
+    wallet: Wallet,
+    transaction: WagerTransaction,
+    eventContext: EventContext,
+  ): Promise<ProcessWagerTransactionResult> {
     // Definida somente quando a transação é REFUND/ROLLBACK e a referência
     // foi encontrada e validada — permanece `undefined` para BET/WIN/LOSS
     // (que não têm referência) e é lida via `reference?.id` mais abaixo.
@@ -232,8 +281,8 @@ export class ProcessWagerTransactionUseCase {
       reference =
         (await this.wagerTransactionRepository.findByProviderAndExternalId(
           trxEm,
-          command.providerId,
-          command.referenceExternalTransactionId!,
+          transaction.providerId,
+          transaction.referenceExternalTransactionId!,
         )) ?? undefined;
 
       if (!reference) {
@@ -277,10 +326,14 @@ export class ProcessWagerTransactionUseCase {
     // Lição registrada no CLAUDE.md (6.1): sem `@ManyToOne` entre agregados
     // (decisão 1.6 — referências são por ID puro), o MikroORM não tem como
     // inferir que `WalletLedgerEntry.transactionId` aponta para esta
-    // WagerTransaction. As duas são linhas NOVAS no mesmo flush, e sem grafo
-    // de relação a ordem de INSERT não é garantida — isso já quebrou de
-    // verdade uma vez neste projeto. Flush explícito e separado da transação
-    // ANTES do lançamento de ledger evita a violação de FK.
+    // WagerTransaction. Quando `transaction` é nova (fluxo de `execute()`),
+    // as duas são linhas NOVAS no mesmo flush, e sem grafo de relação a
+    // ordem de INSERT não é garantida — isso já quebrou de verdade uma vez
+    // neste projeto. Flush explícito e separado da transação ANTES do
+    // lançamento de ledger evita a violação de FK; no fluxo de retry
+    // (`transaction` já existe, é um UPDATE) este flush extra é inofensivo,
+    // só not-strictly-necessary — manter o mesmo caminho para os dois
+    // chamadores evita duas versões do método para manter sincronizadas.
     await this.wagerTransactionRepository.save(trxEm, transaction);
     await trxEm.flush();
 
