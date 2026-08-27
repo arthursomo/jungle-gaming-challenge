@@ -241,10 +241,13 @@ o usuário decidir; nenhuma mudança de código feita aqui.
 - `tsc --noEmit` limpo (modo estrito completo)
 - Suíte de domínio: 79/79 testes passando (80 → 79: o teste dedicado de
   `negate()` foi removido junto com o método)
-- Integração/concorrência: **não verificadas nesta rodada** — Docker Desktop
-  não estava rodando no momento da checagem. Risco considerado desprezível:
-  todas as mudanças ficaram inteiramente na camada de domínio puro (nenhum
-  use case, repositório, controller ou worker foi alterado em
-  comportamento), mas isso não foi comprovado contra infraestrutura real
-  como o resto deste projeto exige — rodar a suíte completa antes de
-  considerar esta rodada definitivamente fechada.
+- Integração + concorrência (contra Postgres/LocalStack reais, Docker
+  subido pelo usuário): **141/142 passando**, rodado 2x seguidas para
+  confirmar ausência de flakiness. O único "fail" é
+  `three-real-instances.smoke.spec.ts`, que por design falha rápido com uma
+  mensagem explicando o motivo quando os 3 containers `app`/`app-2`/`app-3`
+  não estão no ar (não fazem parte deste ciclo de verificação) — não é uma
+  regressão. Nenhuma quebra causada pelas remoções de código morto ou pelos
+  comentários reescritos.
+
+Rodada considerada fechada.
