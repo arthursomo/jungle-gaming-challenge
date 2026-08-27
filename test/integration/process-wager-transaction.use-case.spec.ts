@@ -18,6 +18,7 @@ import {
   ProcessWagerTransactionCommand,
   ProcessWagerTransactionUseCase,
 } from '../../src/application/use-cases/process-wager-transaction.use-case';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 
 const TEST_DATABASE_URL =
   process.env['DATABASE_URL'] ?? 'postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming';
@@ -70,6 +71,7 @@ function buildUseCase(forkedEm: EntityManager): ProcessWagerTransactionUseCase {
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    new MetricsService(),
   );
 }
 

@@ -40,6 +40,7 @@ import { WALLET_LEDGER_ENTRY_REPOSITORY } from '../ports/wallet-ledger-entry-rep
 import type { WalletLedgerEntryRepositoryPort } from '../ports/wallet-ledger-entry-repository.port';
 import { OUTBOX_MESSAGE_REPOSITORY } from '../ports/outbox-message-repository.port';
 import type { OutboxMessageRepositoryPort } from '../ports/outbox-message-repository.port';
+import { MetricsService } from '../../infrastructure/observability/metrics.service';
 
 /**
  * OPENING é o único kind que `WagerTransaction.create()` recusa (ver
@@ -124,9 +125,31 @@ export class ProcessWagerTransactionUseCase {
     @Inject(WALLET_LEDGER_ENTRY_REPOSITORY)
     private readonly ledgerRepository: WalletLedgerEntryRepositoryPort,
     @Inject(OUTBOX_MESSAGE_REPOSITORY) private readonly outboxRepository: OutboxMessageRepositoryPort,
+    private readonly metrics: MetricsService,
   ) {}
 
+  /**
+   * Wrapper fino só de instrumentação (seção 12): mede a duração inteira de
+   * `doExecute()` (todos os desfechos, não só o caminho feliz) e incrementa
+   * o contador de status por `outcome` uma única vez, num só lugar, em vez
+   * de espalhar chamadas de métrica em cada `return` de `doExecute()`. O
+   * `kind` do label vem sempre de `command.kind` (a entrada), não do
+   * `transaction.kind` do resultado — alguns desfechos (`idempotencyConflict`,
+   * `walletNotFound`, `walletPlayerMismatch`) nunca chegam a ter uma
+   * `WagerTransaction` para ler o kind de.
+   */
   async execute(command: ProcessWagerTransactionCommand): Promise<ProcessWagerTransactionResult> {
+    const startedAtMs = Date.now();
+    const result = await this.doExecute(command);
+    this.metrics.observeProcessingDurationSeconds(result.outcome, (Date.now() - startedAtMs) / 1000);
+    this.metrics.incrementProcessed(result.outcome, command.kind);
+    if (result.outcome === 'idempotentReplay') {
+      this.metrics.incrementDuplicate('idempotency_key');
+    }
+    return result;
+  }
+
+  private async doExecute(command: ProcessWagerTransactionCommand): Promise<ProcessWagerTransactionResult> {
     const payloadHash = computeCanonicalPayloadHash(toHashablePayload(command));
 
     // Fast path (fora de transação): otimização, não a garantia real — evita
@@ -156,6 +179,7 @@ export class ProcessWagerTransactionUseCase {
       if (!(error instanceof UniqueConstraintViolationException)) {
         throw error;
       }
+      this.metrics.incrementLockConflict('wager_transaction');
 
       // A corrida real (seção 9): duas requisições concorrentes com a mesma
       // idempotency_key (ou o mesmo par provider+externalTransactionId)

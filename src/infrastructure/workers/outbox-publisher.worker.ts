@@ -4,6 +4,7 @@ import { SendMessageCommand, SQSClient } from '@aws-sdk/client-sqs';
 import { OUTBOX_MESSAGE_REPOSITORY } from '../../application/ports/outbox-message-repository.port';
 import type { OutboxMessageRepositoryPort } from '../../application/ports/outbox-message-repository.port';
 import { SQS_CLIENT } from '../messaging/sqs-client.provider';
+import { MetricsService } from '../observability/metrics.service';
 
 const BATCH_SIZE = 20;
 const POLL_INTERVAL_MS = 5_000;
@@ -44,6 +45,7 @@ export class OutboxPublisherWorker implements OnApplicationBootstrap, OnApplicat
     private readonly em: EntityManager,
     @Inject(OUTBOX_MESSAGE_REPOSITORY) private readonly outboxRepository: OutboxMessageRepositoryPort,
     @Inject(SQS_CLIENT) private readonly sqs: SQSClient,
+    private readonly metrics: MetricsService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -107,6 +109,10 @@ export class OutboxPublisherWorker implements OnApplicationBootstrap, OnApplicat
             );
             message.markPublished(now);
             publishedCount += 1;
+            // Lag = tempo entre o evento ter ocorrido (na transação de
+            // negócio original) e ser efetivamente publicado agora — inclui
+            // qualquer tempo de espera no backoff de tentativas anteriores.
+            this.metrics.observeOutboxPublishLagSeconds((now.getTime() - message.occurredAt.getTime()) / 1000);
           } catch (error) {
             this.logger.warn(
               `Failed to publish outbox message "${message.id}" (event ${message.eventType}, attempt ${
@@ -115,6 +121,7 @@ export class OutboxPublisherWorker implements OnApplicationBootstrap, OnApplicat
             );
             message.scheduleRetry(now);
             failedCount += 1;
+            this.metrics.incrementRetry('outbox_publisher');
           }
           await this.outboxRepository.save(trxEm, message);
         }

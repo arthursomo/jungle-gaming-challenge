@@ -21,6 +21,7 @@ import { OutboxMessageRepository } from '../../src/infrastructure/persistence/re
 import { InboxMessageRepository } from '../../src/infrastructure/persistence/repositories/inbox-message.repository';
 import { ProcessWagerTransactionUseCase } from '../../src/application/use-cases/process-wager-transaction.use-case';
 import { WagerTransactionsConsumer } from '../../src/infrastructure/messaging/wager-transactions.consumer';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 
 const TEST_DATABASE_URL =
   process.env['DATABASE_URL'] ?? 'postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming';
@@ -33,6 +34,7 @@ let orm: MikroORM;
 let em: EntityManager;
 let sqs: SQSClient;
 const activeConsumers: WagerTransactionsConsumer[] = [];
+const metrics = new MetricsService();
 
 beforeAll(async () => {
   orm = await MikroORM.init<import('@mikro-orm/postgresql').PostgreSqlDriver>({
@@ -77,7 +79,7 @@ beforeEach(async () => {
 afterEach(async () => {
   await Promise.all(activeConsumers.map((consumer) => consumer.onApplicationShutdown('test-cleanup')));
   activeConsumers.length = 0;
-});
+}, 10_000); // shutdown espera o poll em andamento (até RECEIVE_WAIT_TIME_SECONDS=5s) — o timeout padrão de 5s do bun test para hooks é uma corrida apertada demais contra isso.
 
 function buildSqsClient(): SQSClient {
   return new SQSClient({
@@ -97,9 +99,11 @@ function startConsumer(): WagerTransactionsConsumer {
       new WagerTransactionRepository(forkedEm),
       new WalletLedgerEntryRepository(forkedEm),
       new OutboxMessageRepository(),
+      metrics,
     ),
     new InboxMessageRepository(forkedEm),
     forkedEm,
+    metrics,
   );
   consumer.onApplicationBootstrap();
   activeConsumers.push(consumer);
@@ -208,7 +212,7 @@ describe('WagerTransactionsConsumer (contra SQS/LocalStack e Postgres reais)', (
       messageId,
     });
     expect(inboxRow?.processedAt).toBeTruthy();
-  });
+  }, 20_000); // orçamento padrão de waitUntil (15s) + margem — o timeout padrão de 5s do bun test não é suficiente aqui.
 
   it('não duplica o efeito quando a mesma mensagem (messageId) é reentregue', async () => {
     const { walletId, playerId } = await createWallet('100.00');
@@ -238,7 +242,7 @@ describe('WagerTransactionsConsumer (contra SQS/LocalStack e Postgres reais)', (
 
     const txRows = await em.fork().find(WagerTransactionOrmEntity, { externalTransactionId });
     expect(txRows).toHaveLength(1);
-  });
+  }, 20_000); // orçamento padrão de waitUntil (15s) + o sleep fixo de 3s + margem.
 
   it('roteia uma mensagem malformada direto pra DLQ, sem tentar reprocessar', async () => {
     const messageId = `msg-${randomUUID()}`;
@@ -263,5 +267,5 @@ describe('WagerTransactionsConsumer (contra SQS/LocalStack e Postgres reais)', (
       }
       return false;
     }, 20_000);
-  });
+  }, 25_000); // orçamento do waitUntil acima (20s) + margem — sem isso, o timeout padrão de 5s do bun test mata o teste antes.
 });

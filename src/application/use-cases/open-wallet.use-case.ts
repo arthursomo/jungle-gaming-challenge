@@ -15,6 +15,7 @@ import { WALLET_LEDGER_ENTRY_REPOSITORY } from '../ports/wallet-ledger-entry-rep
 import type { WalletLedgerEntryRepositoryPort } from '../ports/wallet-ledger-entry-repository.port';
 import { OUTBOX_MESSAGE_REPOSITORY } from '../ports/outbox-message-repository.port';
 import type { OutboxMessageRepositoryPort } from '../ports/outbox-message-repository.port';
+import { MetricsService } from '../../infrastructure/observability/metrics.service';
 
 export interface OpenWalletCommand {
   playerId: string;
@@ -49,6 +50,7 @@ export class OpenWalletUseCase {
     @Inject(WALLET_LEDGER_ENTRY_REPOSITORY)
     private readonly ledgerRepository: WalletLedgerEntryRepositoryPort,
     @Inject(OUTBOX_MESSAGE_REPOSITORY) private readonly outboxRepository: OutboxMessageRepositoryPort,
+    private readonly metrics: MetricsService,
   ) {}
 
   async execute(command: OpenWalletCommand): Promise<OpenWalletUseCaseResult> {
@@ -69,6 +71,7 @@ export class OpenWalletUseCase {
       if (!(error instanceof UniqueConstraintViolationException)) {
         throw error;
       }
+      this.metrics.incrementLockConflict('wallet_open');
 
       const existingAfterRace = await this.checkExisting(command.playerId, command.initialBalance.currency);
       if (!existingAfterRace) {

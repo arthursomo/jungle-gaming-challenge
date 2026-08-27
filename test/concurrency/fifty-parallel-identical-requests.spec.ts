@@ -17,6 +17,7 @@ import {
   ProcessWagerTransactionUseCase,
 } from '../../src/application/use-cases/process-wager-transaction.use-case';
 import { OpenWalletUseCase } from '../../src/application/use-cases/open-wallet.use-case';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 
 /**
  * Seção 13, item 1: "a mesma aposta enviada 50 vezes em paralelo → um único
@@ -50,6 +51,11 @@ afterAll(async () => {
   await orm.close(true);
 });
 
+// Instância única de `MetricsService` (não uma nova por chamada de
+// `buildUseCase()`) — só precisa existir para satisfazer o construtor do use
+// case; nada neste teste lê as métricas produzidas.
+const metrics = new MetricsService();
+
 function buildUseCase(): ProcessWagerTransactionUseCase {
   const forkedEm = em.fork({ clear: true });
   return new ProcessWagerTransactionUseCase(
@@ -58,6 +64,7 @@ function buildUseCase(): ProcessWagerTransactionUseCase {
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    metrics,
   );
 }
 
@@ -69,6 +76,7 @@ function buildOpenWalletUseCase(): OpenWalletUseCase {
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    metrics,
   );
 }
 

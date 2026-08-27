@@ -17,6 +17,7 @@ import {
 } from '../../src/application/use-cases/process-wager-transaction.use-case';
 import { ReconcileWalletUseCase } from '../../src/application/use-cases/reconcile-wallet.use-case';
 import { PendingReferenceReprocessorWorker } from '../../src/infrastructure/workers/pending-reference-reprocessor.worker';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 import { Money } from '../../src/domain/money/money';
 import { WagerTransactionKind } from '../../src/domain/wager-transaction/wager-transaction';
 
@@ -41,6 +42,12 @@ function openOrm(): Promise<MikroORM> {
   });
 }
 
+// Instância única, sobrevivendo ao "reinício" simulado (`ormBefore.close()`
+// + `ormAfter` novo) — métricas não são um dos estados que o reinício testa
+// (isso é sobre o pool de conexões/EntityManager, não sobre contadores em
+// memória), só precisa existir para satisfazer o construtor do use case.
+const metrics = new MetricsService();
+
 function buildOpenWalletUseCase(em: EntityManager): OpenWalletUseCase {
   const forkedEm = em.fork({ clear: true });
   return new OpenWalletUseCase(
@@ -49,6 +56,7 @@ function buildOpenWalletUseCase(em: EntityManager): OpenWalletUseCase {
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    metrics,
   );
 }
 
@@ -60,6 +68,7 @@ function buildProcessUseCase(em: EntityManager): ProcessWagerTransactionUseCase 
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    metrics,
   );
 }
 
@@ -145,6 +154,7 @@ describe('Seção 13.8 — reinício do serviço com prova de consistência fina
         new WalletRepository(forkedEm),
         new WagerTransactionRepository(forkedEm),
         buildProcessUseCase(ormAfter.em),
+        metrics,
       );
       worker.onApplicationBootstrap();
       try {

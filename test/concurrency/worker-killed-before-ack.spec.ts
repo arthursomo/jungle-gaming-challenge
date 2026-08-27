@@ -17,6 +17,7 @@ import { OpenWalletUseCase } from '../../src/application/use-cases/open-wallet.u
 import { ProcessWagerTransactionUseCase } from '../../src/application/use-cases/process-wager-transaction.use-case';
 import { Money } from '../../src/domain/money/money';
 import { WagerTransactionsConsumer } from '../../src/infrastructure/messaging/wager-transactions.consumer';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 
 const TEST_DATABASE_URL =
   process.env['DATABASE_URL'] ?? 'postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming';
@@ -26,6 +27,9 @@ const QUEUE_URL =
 let orm: MikroORM;
 let em: EntityManager;
 let sqs: SQSClient;
+// Instância única, compartilhada entre consumerA/consumerB — só precisa
+// existir para satisfazer o construtor do use case, nada aqui lê métricas.
+const metrics = new MetricsService();
 
 beforeAll(async () => {
   orm = await MikroORM.init<import('@mikro-orm/postgresql').PostgreSqlDriver>({
@@ -65,9 +69,11 @@ function buildConsumer(): WagerTransactionsConsumer {
       new WagerTransactionRepository(forkedEm),
       new WalletLedgerEntryRepository(forkedEm),
       new OutboxMessageRepository(),
+      metrics,
     ),
     new InboxMessageRepository(forkedEm),
     forkedEm,
+    metrics,
   );
 }
 
@@ -80,6 +86,7 @@ async function openWallet(balance: string): Promise<{ walletId: string; playerId
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    metrics,
   );
   const result = await useCase.execute({
     playerId,

@@ -513,12 +513,76 @@ disputa de saldo na mesma wallet e wallets diferentes em paralelo
 referência (`process-wager-transaction.use-case.spec.ts` +
 `pending-reference-reprocessor.worker.spec.ts`).
 
+### Métricas Prometheus — `GET /metrics` (concluído, seção 12)
+
+`src/infrastructure/observability/metrics.service.ts` cobre as 7 categorias
+mínimas exigidas pela seção 12 (`CHALLENGE-README.md`): transações por
+status (`wager_transactions_processed_total{outcome,kind}`), duplicatas
+detectadas (`duplicate_requests_total{source}`, `source` ∈
+{idempotency_key, inbox}), retries (`retries_total{component}`, `component`
+∈ {outbox_publisher, pending_reference_reprocessor}), mensagens em DLQ
+(`sqs_dlq_messages_total`), conflitos de lock
+(`concurrent_write_conflicts_total{context}`, `context` ∈ {wager_transaction,
+wallet_open, inbox} — os 3 pontos onde o código já captura
+`UniqueConstraintViolationException` como a corrida esperada de
+idempotência), outbox lag (`outbox_publish_lag_seconds`, histograma) e
+latência de processamento (`wager_transaction_processing_duration_seconds{outcome}`,
+histograma).
+
+**Decisão de API** (verificada em `node_modules/prom-client/index.d.ts` e
+`lib/metric.js` antes de escrever qualquer código, não adivinhada):
+`MetricsService` cria sua PRÓPRIA `Registry` (não o `register` global que o
+`prom-client` usa por padrão quando `registers` não é passado no construtor
+de cada métrica) — evita colisão de "metric already registered" quando
+testes instanciam múltiplas cópias de `MetricsService` no mesmo processo bun
+(mesmo padrão de isolamento já usado pelos testes de concorrência, seção
+6.3). Um único `ObservabilityModule` (`providers/exports: [MetricsService]`)
+é importado por `ApplicationModule`, `MessagingModule`, `WorkersModule` e
+`HttpInterfaceModule` — como módulos do Nest são singletons no grafo de DI,
+os 4 acabam injetando a MESMA instância, então métricas incrementadas por um
+worker aparecem no `/metrics` exposto pelo HTTP. Verificado de ponta a
+ponta, não só compilado: com os 3 containers reais (`app`/`app-2`/`app-3`)
+no ar, `curl :3000/metrics` mostrou `retries_total` populado pelo
+`PendingReferenceReprocessorWorker` e `outbox_publish_lag_seconds` populado
+pelo `OutboxPublisherWorker`; abrir uma wallet + processar um BET + repetir
+a mesma requisição (replay) via HTTP incrementou
+`wager_transactions_processed_total{outcome="processed"}`,
+`{outcome="idempotentReplay"}` e `duplicate_requests_total{source="idempotency_key"}`
+exatamente como esperado.
+
+`MetricsController` usa `@Header('Content-Type', Registry.PROMETHEUS_CONTENT_TYPE)`
+em vez de `@Res()` + `Response` do Express — decisão deliberada: nem
+`express` nem `@types/express` são dependência direta deste projeto (só
+chegam transitivamente via `@nestjs/platform-express`, sem `.d.ts` própria
+instalada), e acoplar o controller a esses tipos só para um header estático
+não valeria a pena.
+
+Instrumentar os use cases/consumer/workers exigiu adicionar `MetricsService`
+como dependência de construtor em `ProcessWagerTransactionUseCase`,
+`OpenWalletUseCase`, `WagerTransactionsConsumer`, `OutboxPublisherWorker` e
+`PendingReferenceReprocessorWorker` — todos instanciados manualmente (sem DI
+do Nest) em 8 arquivos de teste (`test/integration/*.spec.ts` e
+`test/concurrency/*.spec.ts`), que precisaram de um `new MetricsService()`
+extra em cada call site. Efeito colateral bom: isso forçou rodar a suíte
+inteira de novo e revelou 2 bugs de teste PRÉ-EXISTENTES, sem relação com
+métricas — dois testes com sleeps deliberados de 6s/20s sem `it(...,
+timeout)` explícito no `outbox-publisher.worker.spec.ts` e
+`wager-transactions.consumer.spec.ts` (o `afterEach` deste último também
+sofria disso: `onApplicationShutdown()` do consumer espera até
+`RECEIVE_WAIT_TIME_SECONDS`=5s, uma corrida apertada contra o timeout padrão
+de hook do bun test, também 5s) — corrigidos com timeouts explícitos, não
+descobertos por este trabalho de métricas em si, mas achados por rodar a
+suíte de novo depois de qualquer lote de edições, como manda a seção 0.
+
 ### Ainda não existe
-- Observabilidade além do que os logs estruturados do Nest já dão de
-  graça (logs de query do MikroORM, logs por evento nos workers/consumer) —
-  nenhuma métrica (Prometheus/`prom-client`, já uma dependência instalada
-  mas não usada) foi adicionada ainda. `README.md` de setup e
-  `ARCHITECTURE.md` de decisões também faltam.
+- Logs estruturados em JSON com `correlationId`/`messageId`/`transactionId`/
+  `walletId`/`providerId` (seção 12, seção "obrigatório", distinta de
+  métricas) — `nestjs-pino`/`pino-http` já são dependências instaladas mas
+  nunca configuradas. Os logs estruturados que já existem (query logs do
+  MikroORM, eventos de negócio por outcome, divergências de reconciliação)
+  são o formato padrão do `Logger` do Nest, não JSON com esses campos
+  correlacionados.
+- `README.md` de setup e `ARCHITECTURE.md` de decisões.
 - Autenticação: **decisão já tomada** — não implementar (vale 0 pontos na
   seção 14 do desafio). `NoopAuthGuard` já existe e está registrado
   globalmente como ponto de extensão (`src/interfaces/http/auth/`);
@@ -859,16 +923,14 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 | Correção financeira + Concorrência + Idempotência + Mensageria | 70 | **Completo**: domínio, infra, os 2 use cases, a API HTTP (wallets + wagering), o consumer SQS e os 2 workers (outbox publisher, reprocessamento de PENDING_REFERENCE) prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app` com os 3 componentes de fundo rodando) |
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
 | Testes | 10 | **Completo**: 80 unit + 32 integração + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
-| Observabilidade | 5 | Logs estruturados do Nest (query logs, eventos de negócio por outcome, divergências de reconciliação) já existem como efeito colateral; nenhuma métrica dedicada (`prom-client` instalado, não usado) |
+| Observabilidade | 5 | **Métricas completas** (`GET /metrics`, seção 12, ver seção 3 — as 7 categorias mínimas exigidas, verificadas contra Docker real) + logs estruturados do Nest já existentes como efeito colateral; falta só logs JSON correlacionados (`nestjs-pino`, instalado mas não configurado) |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** com os blocos de 70 e 10 pontos
-completos, os únicos gaps reais que restam são observabilidade e
-documentação: (1) métricas básicas (`prom-client` já é dependência, só
-falta instrumentar contadores/histogramas nos pontos-chave: transações
-processadas por outcome, saldo de mensagens na outbox, tentativas de
-reprocessamento); (2) `README.md` (setup, como rodar, como testar) +
-`ARCHITECTURE.md` (decisões e seus porquês — praticamente já escrito,
-espalhado pelos comentários do código e por este arquivo; o trabalho aqui é
-consolidar, não descobrir).
+**Ordem sugerida a partir daqui:** com os blocos de 70, 10 (testes) e a
+maior parte de observabilidade completos, os gaps reais que restam são: (1)
+logs estruturados em JSON correlacionados (`nestjs-pino`/`pino-http`, seção
+12 — distinto de métricas, que já está pronto); (2) `README.md` (setup, como
+rodar, como testar) + `ARCHITECTURE.md` (decisões e seus porquês —
+praticamente já escrito, espalhado pelos comentários do código e por este
+arquivo; o trabalho aqui é consolidar, não descobrir).

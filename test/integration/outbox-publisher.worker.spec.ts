@@ -11,6 +11,7 @@ import { WagerTransactionProcessed } from '../../src/domain/messaging/events';
 import { WagerTransaction, WagerTransactionKind } from '../../src/domain/wager-transaction/wager-transaction';
 import { Money } from '../../src/domain/money/money';
 import { OutboxPublisherWorker } from '../../src/infrastructure/workers/outbox-publisher.worker';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 
 const TEST_DATABASE_URL =
   process.env['DATABASE_URL'] ?? 'postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming';
@@ -80,7 +81,12 @@ function buildSqsClient(): SQSClient {
 
 function startWorker(): OutboxPublisherWorker {
   const forkedEm = em.fork({ clear: true });
-  const worker = new OutboxPublisherWorker(forkedEm, new OutboxMessageRepository(), buildSqsClient());
+  const worker = new OutboxPublisherWorker(
+    forkedEm,
+    new OutboxMessageRepository(),
+    buildSqsClient(),
+    new MetricsService(),
+  );
   worker.onApplicationBootstrap();
   activeWorkers.push(worker);
   return worker;
@@ -174,5 +180,5 @@ describe('OutboxPublisherWorker (contra SQS/LocalStack e Postgres reais)', () =>
       new ReceiveMessageCommand({ QueueUrl: INTEGRATION_EVENTS_QUEUE_URL, WaitTimeSeconds: 2, MaxNumberOfMessages: 10 }),
     );
     expect(received.Messages ?? []).toHaveLength(0);
-  });
+  }, 15_000); // sleep deliberado de 6s (linha acima) + polling — excede o timeout padrão de 5s do bun test.
 });

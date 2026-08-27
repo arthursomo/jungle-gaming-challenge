@@ -12,6 +12,7 @@ import { WagerTransactionRepository } from '../../src/infrastructure/persistence
 import { OutboxMessageRepository } from '../../src/infrastructure/persistence/repositories/outbox-message.repository';
 import { Money } from '../../src/domain/money/money';
 import { OpenWalletCommand, OpenWalletUseCase } from '../../src/application/use-cases/open-wallet.use-case';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 
 const TEST_DATABASE_URL =
   process.env['DATABASE_URL'] ?? 'postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming';
@@ -40,6 +41,7 @@ function buildUseCase(forkedEm: EntityManager): OpenWalletUseCase {
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    new MetricsService(),
   );
 }
 

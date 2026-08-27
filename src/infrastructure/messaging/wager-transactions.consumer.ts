@@ -18,6 +18,7 @@ import {
   ProcessWagerTransactionUseCase,
 } from '../../application/use-cases/process-wager-transaction.use-case';
 import { SQS_CLIENT } from './sqs-client.provider';
+import { MetricsService } from '../observability/metrics.service';
 import {
   MalformedWagerTransactionMessageError,
   parseWagerTransactionRequestedEnvelope,
@@ -99,6 +100,7 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
     private readonly processWagerTransactionUseCase: ProcessWagerTransactionUseCase,
     @Inject(INBOX_MESSAGE_REPOSITORY) private readonly inboxRepository: InboxMessageRepositoryPort,
     private readonly em: EntityManager,
+    private readonly metrics: MetricsService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -227,6 +229,7 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
       // reprocessa (nem precisaria: o idempotencyKey da WagerTransaction já
       // tornaria isso seguro, mas o inbox evita até a leitura/tentativa de
       // escrita à toa no caminho de negócio).
+      this.metrics.incrementDuplicate('inbox');
       this.logger.log(`Message "${envelope.messageId}" already processed — skipping and ack'ing redelivery`);
       return;
     }
@@ -265,6 +268,7 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
       if (!(error instanceof UniqueConstraintViolationException)) {
         throw error;
       }
+      this.metrics.incrementLockConflict('inbox');
       // Duas réplicas receberam a mesma mensagem quase ao mesmo tempo (raro,
       // mas o SQS é at-least-once de propósito — seção 3): a OUTRA já
       // inseriu a linha de inbox para este (consumerName, messageId) entre
@@ -301,6 +305,7 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
   }
 
   private async moveToDlq(body: string, sourceQueueUrl: string, receiptHandle: string): Promise<void> {
+    this.metrics.incrementDlqMessage();
     const dlqUrl = requireEnv('SQS_WAGER_TRANSACTIONS_DLQ_URL');
     await this.sqs.send(
       new SendMessageCommand({

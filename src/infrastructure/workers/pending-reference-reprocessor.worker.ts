@@ -6,6 +6,7 @@ import type { WalletRepositoryPort } from '../../application/ports/wallet-reposi
 import { WAGER_TRANSACTION_REPOSITORY } from '../../application/ports/wager-transaction-repository.port';
 import type { WagerTransactionRepositoryPort } from '../../application/ports/wager-transaction-repository.port';
 import { ProcessWagerTransactionUseCase } from '../../application/use-cases/process-wager-transaction.use-case';
+import { MetricsService } from '../observability/metrics.service';
 
 const BATCH_SIZE = 20;
 
@@ -59,6 +60,7 @@ export class PendingReferenceReprocessorWorker implements OnApplicationBootstrap
     @Inject(WAGER_TRANSACTION_REPOSITORY)
     private readonly wagerTransactionRepository: WagerTransactionRepositoryPort,
     private readonly processWagerTransactionUseCase: ProcessWagerTransactionUseCase,
+    private readonly metrics: MetricsService,
   ) {}
 
   onApplicationBootstrap(): void {
@@ -141,6 +143,7 @@ export class PendingReferenceReprocessorWorker implements OnApplicationBootstrap
           const expired = now.getTime() - transaction.createdAt.getTime() > REFERENCE_TTL_MS;
           const eventContext: EventContext = { correlationId: transaction.id };
 
+          this.metrics.incrementRetry('pending_reference_reprocessor');
           await this.processWagerTransactionUseCase.retryPendingReference(trxEm, wallet, transaction, eventContext, {
             expired,
           });

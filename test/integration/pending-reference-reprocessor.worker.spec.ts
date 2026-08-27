@@ -17,6 +17,7 @@ import {
   ProcessWagerTransactionUseCase,
 } from '../../src/application/use-cases/process-wager-transaction.use-case';
 import { PendingReferenceReprocessorWorker } from '../../src/infrastructure/workers/pending-reference-reprocessor.worker';
+import { MetricsService } from '../../src/infrastructure/observability/metrics.service';
 
 const TEST_DATABASE_URL =
   process.env['DATABASE_URL'] ?? 'postgres://wagering_runtime:runtime_dev_only@localhost:5432/jungle_gaming';
@@ -24,6 +25,7 @@ const TEST_DATABASE_URL =
 let orm: MikroORM;
 let em: EntityManager;
 const activeWorkers: PendingReferenceReprocessorWorker[] = [];
+const metrics = new MetricsService();
 
 beforeAll(async () => {
   orm = await MikroORM.init<import('@mikro-orm/postgresql').PostgreSqlDriver>({
@@ -51,6 +53,7 @@ function buildUseCase(forkedEm: EntityManager): ProcessWagerTransactionUseCase {
     new WagerTransactionRepository(forkedEm),
     new WalletLedgerEntryRepository(forkedEm),
     new OutboxMessageRepository(),
+    metrics,
   );
 }
 
@@ -61,6 +64,7 @@ function startWorker(): PendingReferenceReprocessorWorker {
     new WalletRepository(forkedEm),
     new WagerTransactionRepository(forkedEm),
     buildUseCase(forkedEm),
+    metrics,
   );
   worker.onApplicationBootstrap();
   activeWorkers.push(worker);
