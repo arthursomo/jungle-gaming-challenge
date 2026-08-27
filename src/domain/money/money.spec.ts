@@ -111,13 +111,6 @@ describe('Money', () => {
       expect(result.toJSON().amount).toBe('-20.00');
     });
 
-    it('negate() inverte o sinal — base da semântica de ROLLBACK', () => {
-      const credit = Money.from({ amount: '25.00', currency: 'BRL' });
-      const inverted = credit.negate();
-      expect(inverted.toJSON().amount).toBe('-25.00');
-      expect(inverted.negate().equals(credit)).toBe(true);
-    });
-
     it('add()/subtract() entre moedas diferentes lançam CurrencyMismatchError', () => {
       const brl = Money.from({ amount: '10.00', currency: 'BRL' });
       const usd = Money.from({ amount: '10.00', currency: 'USD' });

@@ -17,12 +17,14 @@ export class WalletRepository implements WalletRepositoryPort {
    * do pacote (`mikro-orm-core.module.js`), não assumido de memória.
    *
    * Esta é a instância "raiz" fornecida pelo `@mikro-orm/nestjs`. Para que
-   * cada requisição HTTP e cada mensagem SQS processada rodem isoladas umas
-   * das outras, o bootstrap da aplicação (`src/main.ts`, ainda não escrito
-   * neste ponto do desenvolvimento) precisa registrar o middleware
-   * `RequestContext` do MikroORM — sem isso, injetar esta instância
-   * "global" aqui seria arriscado sob concorrência real. Documentar melhor
-   * em ARCHITECTURE.md quando o bootstrap for escrito.
+   * cada requisição HTTP rode isolada das outras, `PersistenceModule`
+   * registra o middleware `RequestContext` do MikroORM automaticamente
+   * (`registerRequestContext: true` é o default do `MikroOrmModule.forRoot()`
+   * — ver o comentário em `persistence.module.ts`). Fora do ciclo de
+   * requisição HTTP (consumer SQS, workers de background) esse middleware
+   * não se aplica — cada um abre seu próprio `RequestContext.create()`
+   * manualmente (lição 6.9, `CLAUDE.md`) ou usa `em.transactional(cb,
+   * { clear: true })` para isolar a transação sem depender dele.
    */
   constructor(private readonly em: EntityManager) {}
 

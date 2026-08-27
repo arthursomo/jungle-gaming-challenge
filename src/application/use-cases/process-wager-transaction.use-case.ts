@@ -207,15 +207,20 @@ export class ProcessWagerTransactionUseCase {
 
     try {
       // `clear: true` é necessário porque injetamos a `EntityManager` RAIZ
-      // (compartilhada por todas as requisições, via DI singleton) em vez de
-      // um fork por requisição — o `main.ts` que registraria o middleware
-      // `RequestContext` do MikroORM ainda não existe. Sem isso, a doc do
-      // próprio `transactional()` (`EntityManager.js`) é explícita: chamadas
-      // concorrentes sobre a mesma instância raiz não têm isolamento
-      // garantido. `clear: true` é a alternativa oficialmente documentada a
-      // forkar manualmente — e evita repetir o problema da lição 6.2
-      // (`em.fork()` + `begin()/commit()` manual já produziu resultados
-      // inconsistentes numa investigação anterior deste projeto).
+      // (compartilhada via DI singleton), não um fork já isolado. Para
+      // requisições HTTP, `PersistenceModule` registra o middleware
+      // `RequestContext` do MikroORM (ver comentário em `wallet.repository.ts`),
+      // que já cobriria isso — mas este use case é chamado IGUALMENTE pelo
+      // consumer SQS e pelo worker de PENDING_REFERENCE (seção 10 exige
+      // reusar o mesmo use case pelas duas entradas), nenhum dos quais roda
+      // dentro desse middleware. `clear: true` torna o use case correto por
+      // si só sob concorrência real, sem depender de quem o chama ter
+      // configurado o contexto certo — a doc do próprio `transactional()`
+      // (`EntityManager.js`) é explícita que reusar uma instância raiz sem
+      // isso não tem isolamento garantido. É a alternativa oficialmente
+      // documentada a forkar manualmente — e evita repetir o problema da
+      // lição 6.2 (`em.fork()` + `begin()/commit()` manual já produziu
+      // resultados inconsistentes numa investigação anterior deste projeto).
       return await this.em.transactional(
         (trxEm) => this.processWithinTransaction(trxEm, command, payloadHash),
         { clear: true },

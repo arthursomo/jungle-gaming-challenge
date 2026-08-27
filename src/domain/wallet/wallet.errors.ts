@@ -12,22 +12,6 @@ export class InsufficientBalanceError extends BusinessRuleViolationError {
   }
 }
 
-/**
- * Uma reversão (REFUND/ROLLBACK) que produziria saldo negativo. Deliberadamente
- * um código DIFERENTE de InsufficientBalanceError (seção 7, regra 9): saldo
- * insuficiente numa aposta nova é "o jogador não tem dinheiro"; saldo
- * insuficiente numa reversão é "o saldo já mudou desde a operação original" —
- * são situações operacionalmente diferentes para quem decide o que fazer a
- * seguir.
- */
-export class ReversalWouldCauseNegativeBalanceError extends BusinessRuleViolationError {
-  readonly code = 'WALLET.REVERSAL_WOULD_CAUSE_NEGATIVE_BALANCE';
-
-  constructor() {
-    super('Applying this reversal would cause the wallet balance to go negative');
-  }
-}
-
 export class WalletCurrencyMismatchError extends BusinessRuleViolationError {
   readonly code = 'WALLET.CURRENCY_MISMATCH';
 
@@ -40,9 +24,10 @@ export class WalletCurrencyMismatchError extends BusinessRuleViolationError {
 
 /**
  * Erro de programação, não de negócio: alguém tentou debitar/creditar um valor
- * zero ou negativo diretamente na wallet. As regras de sinal (negate() para
- * ROLLBACK, etc.) são resolvidas ANTES de chegar aqui, na camada de aplicação
- * que decide a direção — a Wallet nunca deveria receber uma magnitude inválida.
+ * zero ou negativo diretamente na wallet. A direção (débito ou crédito) já foi
+ * decidida ANTES de chegar aqui — por `WagerTransaction.ledgerDirectionFor()`,
+ * que escolhe entre chamar `wallet.debit()` ou `wallet.credit()` (nunca uma
+ * magnitude negativa) — a Wallet nunca deveria receber um valor inválido.
  */
 export class InvalidWalletOperationAmountError extends InvariantViolationError {
   readonly code = 'WALLET.INVALID_OPERATION_AMOUNT';

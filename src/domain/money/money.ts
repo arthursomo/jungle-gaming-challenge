@@ -136,11 +136,6 @@ export class Money {
     return new Money(this.value.minus(other.value), this.currency);
   }
 
-  /** Inverte o sinal. Base para ROLLBACK: "aplicar o oposto do que a referência fez". */
-  negate(): Money {
-    return new Money(this.value.negated(), this.currency);
-  }
-
   isZero(): boolean {
     return this.value.isZero();
   }

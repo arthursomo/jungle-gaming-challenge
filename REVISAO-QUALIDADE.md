@@ -131,3 +131,120 @@ Todas as correções acima foram seguidas de:
 Nenhuma correção desta lista alterou comportamento — são todas mudanças de
 precisão de comentário ou remoção de código sem uso, por isso a suíte de
 testes permaneceu 100% verde do início ao fim.
+
+---
+
+# Segunda rodada — revisão pedida com o projeto já completo (100/100 + diferenciais)
+
+Pedido explícito do usuário depois de fechar todo o escopo obrigatório e os
+dois diferenciais opcionais (teste de carga; partidas dobradas descartado de
+propósito): "Você fez uma checagem em todos os arquivos para ver se não
+tinha código morto ou comentário sem sentido?" — resposta honesta: não,
+ainda não tinha sido feita como passada dedicada (só correções pontuais
+quando eu esbarrava em algo ao editar). Esta seção é essa passada,
+feita agora.
+
+Metodologia: (1) grep por TODO/FIXME/HACK e código comentado — nada
+encontrado; (2) checagem de todo `export` de nível superior em `src/`
+contra seus usos no resto do repositório, pra achar tipo/classe/função
+exportada e nunca importada em lugar nenhum; (3) checagem de todo método
+público de cada classe de domínio contra seus usos fora do próprio arquivo
+(e fora do próprio spec), pra achar método nunca chamado por nenhum
+use case/worker/consumer/controller real.
+
+## 8. Classe de erro morta com comentário que afirma ser o mecanismo real
+
+**Arquivo:** `src/domain/wallet/wallet.errors.ts`
+
+`ReversalWouldCauseNegativeBalanceError` existia, com um comentário
+explicando que era "deliberadamente um código DIFERENTE de
+InsufficientBalanceError" para distinguir saldo insuficiente numa aposta de
+saldo insuficiente numa reversão — mas a classe nunca era lançada em lugar
+nenhum. O mecanismo REAL (confirmado lendo `wallet.ts`) é `Wallet.debit()`/
+`credit()` lançarem sempre o mesmo `InsufficientBalanceError` genérico, e
+`ProcessWagerTransactionUseCase.translateBalanceError()` traduzir para o
+`FailureCode` certo por contexto (`INSUFFICIENT_BALANCE` vs
+`REVERSAL_WOULD_CAUSE_NEGATIVE_BALANCE`) — os dois FailureCodes existem e
+são usados de verdade; só a classe de erro dedicada nunca foi.
+
+**Risco se não corrigido:** alguém lendo o comentário concluiria que existe
+uma distinção de TIPO de erro no domínio quando na verdade a distinção
+acontece inteiramente no use case, sobre o mesmo erro.
+
+**Correção:** classe removida.
+
+## 9. `Money.negate()` — método morto com a MESMA alegação falsa em 3 lugares
+
+**Arquivos:** `src/domain/money/money.ts`, `src/domain/wallet/wallet.errors.ts`,
+`src/domain/money/money.errors.ts`
+
+`negate()` tinha o comentário "Base para ROLLBACK: 'aplicar o oposto do que
+a referência fez'" — e a mesma alegação se repetia, com palavras diferentes,
+em DOIS outros arquivos (`wallet.errors.ts`: "As regras de sinal (negate()
+para ROLLBACK, etc.) são resolvidas... na camada de aplicação"; e
+`money.errors.ts`, sobre por que resultados aritméticos internos podem ser
+negativos: "isso é legítimo e é o próprio motivo de negate() existir").
+Nenhuma delas é verdade: `WagerTransaction.ledgerDirectionFor()` resolve a
+direção de um ROLLBACK invertendo o ENUM `LedgerDirection` (Debit↔Credit) —
+nunca invertendo o sinal de um `Money`. `negate()` não tinha nenhuma chamada
+em `src/application`, `src/infrastructure` ou `src/interfaces`; só existia
+no próprio teste unitário do método.
+
+**Risco se não corrigido:** três pontos de documentação diferentes
+reforçando um mecanismo que não existe — o tipo de erro que sobrevive
+porque cada leitura isolada "parece" confirmar as outras.
+
+**Correção:** método e seu teste dedicado removidos; os dois comentários em
+`wallet.errors.ts`/`money.errors.ts` reescritos para descrever o mecanismo
+real (inversão de enum) e o caso genuíno de resultado interno negativo
+(`ReconcileWalletUseCase` calculando uma diferença que pode ser negativa).
+
+## 10. Dois comentários "ainda não existe" sobre coisas que já existem há muito tempo
+
+**Arquivos:** `src/infrastructure/persistence/repositories/wallet.repository.ts`,
+`src/application/use-cases/process-wager-transaction.use-case.ts`
+
+Os dois diziam, ao pé da letra, que "`src/main.ts` ainda não existe" — verdade
+quando escritos (bem no início do projeto), falso agora: `main.ts` existe,
+registra o middleware `RequestContext` via `PersistenceModule`, e
+`ARCHITECTURE.md` (que um dos dois comentários também dizia "ainda não
+escrito") também já existe. Mesma categoria do achado 4 da primeira rodada
+deste arquivo — o tipo de comentário que não foi atualizado quando a
+realidade que ele descrevia mudou.
+
+**Correção:** reescritos para descrever o design real e atual — por que
+`{ clear: true }` continua necessário mesmo com o middleware existindo (o
+use case também é chamado pelo consumer SQS e pelo worker de
+PENDING_REFERENCE, nenhum dos quais passa pelo middleware HTTP).
+
+## 11. Achado reportado, não corrigido: um caminho de falha modelado mas nunca usado
+
+**Arquivos:** `src/domain/wager-transaction/wager-transaction.ts` (`fail()`),
+`src/domain/wager-transaction/failure-code.ts` (`InfrastructurePermanentFailure`)
+
+Diferente dos achados acima, este não é um comentário errado — é uma
+funcionalidade real, modelada e testada no domínio (`fail()` move a
+transação para o status terminal `FAILED`, distinto de `REJECTED`;
+`FailureCode.InfrastructurePermanentFailure` existe especificamente para
+isso), mas **nunca invocada por nenhum use case, worker ou consumer real**.
+Hoje, um erro de infraestrutura genuíno durante o processamento de uma
+`WagerTransaction` simplesmente propaga como exceção não tratada, em vez de
+marcar a transação como `FAILED` com um failureCode apropriado.
+
+Não decidi sozinho se isso é (a) um ponto de extensão intencionalmente
+deixado para o futuro, ou (b) modelagem esquecida que deveria ser removida
+por consistência — é uma decisão de design, não uma limpeza. Reportado para
+o usuário decidir; nenhuma mudança de código feita aqui.
+
+## Verificação após a segunda rodada
+
+- `tsc --noEmit` limpo (modo estrito completo)
+- Suíte de domínio: 79/79 testes passando (80 → 79: o teste dedicado de
+  `negate()` foi removido junto com o método)
+- Integração/concorrência: **não verificadas nesta rodada** — Docker Desktop
+  não estava rodando no momento da checagem. Risco considerado desprezível:
+  todas as mudanças ficaram inteiramente na camada de domínio puro (nenhum
+  use case, repositório, controller ou worker foi alterado em
+  comportamento), mas isso não foi comprovado contra infraestrutura real
+  como o resto deste projeto exige — rodar a suíte completa antes de
+  considerar esta rodada definitivamente fechada.

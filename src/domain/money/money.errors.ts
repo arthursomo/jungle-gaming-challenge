@@ -23,9 +23,10 @@ export class NegativeAmountNotAllowedError extends DomainValidationError {
   readonly code = 'MONEY.NEGATIVE_AMOUNT_NOT_ALLOWED';
 
   constructor() {
-    // Só é lançado no boundary de contrato (Money.from). Resultados internos de
-    // operações aritméticas (subtract/negate) podem ser negativos — isso é
-    // legítimo e é o próprio motivo de negate() existir.
+    // Só é lançado no boundary de contrato (Money.from). Um resultado interno
+    // de `subtract()` pode ser negativo (ex.: para calcular uma diferença em
+    // `ReconcileWalletUseCase`) sem passar por essa validação — é legítimo,
+    // porque não é um valor de ENTRADA, é o resultado de uma operação.
     super('Negative amounts are not allowed in input contracts');
   }
 }
