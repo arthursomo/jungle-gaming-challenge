@@ -128,7 +128,35 @@ explicando exatamente o que subir — não um erro de conexão genérico.
 | `bun run test:integration` | `test/integration`, timeout de 30s |
 | `bun run test:concurrency` | `test/concurrency`, timeout de 60s |
 | `bun run migration:up/down/pending` | Migrations via API programática do MikroORM (`scripts/migrate.ts`) — não a CLI oficial, ver `ARCHITECTURE.md` |
-| `bun run test:load` | **Não implementado** — diferencial opcional do desafio (seção 14), fora do escopo coberto nesta entrega |
+| `bun run test:load` | Teste de carga contra a API HTTP real (diferencial opcional, seção 14) — ver seção própria abaixo |
+
+## Teste de carga
+
+Diferencial opcional da seção 14 do desafio. Roda contra a API HTTP real
+(não chama use cases diretamente) — o mesmo contrato que um provedor de jogo
+real usaria. Precisa das 3 réplicas reais no ar:
+
+```bash
+docker compose up -d postgres localstack migrate app app-2 app-3
+bun run test:load
+```
+
+Gera um relatório em `test/load/results/<timestamp>.md` com metodologia,
+throughput, latência (p50/p95/p99), taxa de erro, idempotência sob carga
+(replay deliberado durante a geração de carga), conflitos de concorrência,
+outbox lag e uma reconciliação financeira de todas as wallets envolvidas.
+Todo parâmetro (duração, concorrência, tamanho do pool de wallets, saldo da
+hot wallet, fração de replay) é configurável por env var — ver o topo de
+`test/load/run.ts`. Metodologia completa e a análise do resultado mais
+recente estão em [`ARCHITECTURE.md`](./ARCHITECTURE.md#teste-de-carga).
+
+**Antes de rodar**, se o Postgres já tiver sido usado para outros testes na
+mesma máquina, esvazie o backlog da outbox para não poluir a métrica de
+outbox lag com mensagens antigas de sessões anteriores:
+
+```bash
+docker exec <container-do-postgres> psql -U postgres -d jungle_gaming -c "TRUNCATE outbox_messages;"
+```
 
 ## Referência rápida da API
 
@@ -184,6 +212,9 @@ scripts/
 test/
   integration/        contra Postgres/LocalStack reais
   concurrency/        seção 13 do desafio — concorrência real
+  load/                teste de carga (diferencial opcional, seção 14)
+    run.ts             orquestrador — `bun run test:load`
+    results/           relatórios gerados, um arquivo por execução
 docker-compose.yml     Postgres + LocalStack + migrate (one-shot) + 3 réplicas
 Dockerfile             multi-stage, roda bun nativo (sem build separado)
 docker/localstack/init/ script que cria as filas FIFO no boot do LocalStack

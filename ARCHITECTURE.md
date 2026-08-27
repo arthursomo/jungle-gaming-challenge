@@ -234,6 +234,50 @@ real (não implícito) — documentado no próprio arquivo do guard. Qualquer
 mecanismo real (API key por provedor, JWT, mTLS) entraria substituindo esse
 guard, sem tocar em nenhum controller.
 
+### Teste de carga
+
+Diferencial opcional da seção 14 (`test/load/run.ts`, `bun run test:load`).
+Fala HTTP real com as 3 réplicas do `docker-compose.yml` — não chama use
+cases diretamente — e é deliberadamente mais do que um gerador de RPS: a
+pergunta que o experimento responde é "o sistema continua financeiramente
+correto e idempotente sob HTTP real, concorrência real e múltiplas réplicas
+reais?", não "quantos req/s ele aguenta". Duas fases:
+
+1. **baseline** — `BET` espalhado por um pool de wallets com saldo alto
+   (throughput/latência sem contenção artificial), com uma fração das
+   requisições reenviando deliberadamente a mesma `Idempotency-Key` +
+   payload de uma submissão anterior, para confirmar idempotência sob
+   concorrência real de HTTP — não só nos testes de integração.
+2. **hotwallet** — o cenário obrigatório da seção 8 escalado para HTTP real:
+   dezenas de workers concorrentes na MESMA wallet, com saldo baixo o
+   suficiente para esgotar de verdade, observando o lock pessimista
+   serializar escritas sob carga sem o saldo nunca ficar negativo.
+
+Depois da carga: uma reconciliação (`POST .../reconciliation`) de TODAS as
+wallets envolvidas, e um diff de `/metrics` (somado das 3 réplicas — cada
+uma tem sua própria `Registry`, processos distintos) antes/depois da janela.
+
+**Resultado da última execução** (relatório completo em
+`test/load/results/`, ver o mais recente): ~16.700 requisições HTTP reais
+(30s de baseline @ concorrência 20 + 20s de hotwallet @ concorrência 30),
+**0 erros inesperados**, **590/590 replays de idempotência confirmados**
+corretamente sob concorrência real, e **21/21 wallets reconciliadas sem
+divergência** — incluindo a hot wallet, que foi debitada repetidamente até
+esgotar o saldo (750 BRL) sem nunca ficar negativa. O experimento também
+revelou um achado real de capacidade: o publicador da outbox (lote fixo de
+20 mensagens/ciclo/réplica a cada 5s) não acompanha o pico de geração de
+eventos desta carga — uma fração significativa das mensagens geradas
+continuou na fila além da janela de dreno medida. Isso não é uma falha de
+correção (nenhum evento se perde; o backoff é indefinido, ver seção acima),
+mas é um limite real de throughput sustentado que valeria a pena discutir
+numa conversa de capacity planning — ver a análise completa no relatório.
+
+O próprio teste de carga encontrou um bug real antes de qualquer análise:
+`POST /wallets/:walletId/reconciliation` respondia com o 201 padrão do Nest
+para POST em vez de 200 (a reconciliação recalcula e relata, não cria um
+recurso — mesmo racional já aplicado em `WageringController.submit()`).
+Corrigido com `@HttpCode(HttpStatus.OK)`.
+
 ## Trade-offs e limitações conhecidas
 
 - **`INSTANCE_ID`** é definido por réplica no `docker-compose.yml` e
@@ -242,9 +286,13 @@ guard, sem tocar em nenhum controller.
   a mesma necessidade prática (distinguir de qual container/processo um log
   veio) sem precisar de uma variável extra. Ponto de extensão óbvio se um
   dia for necessário rotular métricas por instância.
-- **`bun run test:load`** existe como script no `package.json` mas
-  `test/load/run.ts` não foi implementado — é o diferencial opcional da
-  seção 14, fora do escopo coberto nesta entrega.
+- **O lote fixo do publicador da outbox (20 mensagens/ciclo/réplica, a cada
+  5s) pode acumular backlog sob carga sustentada** — descoberto pelo próprio
+  teste de carga (seção acima), não por inspeção. Não é uma falha de
+  correção (o backoff é indefinido, nenhum evento se perde), mas é o
+  primeiro limite de throughput que apareceria em produção sob volume alto
+  e sustentado; aumentar `BATCH_SIZE` ou paralelizar o claim dentro de uma
+  réplica seriam os próximos passos óbvios se isso importasse na prática.
 - **A suíte de concorrência principal simula múltiplas instâncias no mesmo
   processo**, não containers Docker totalmente separados — ver a seção
   "Estratégia de testes de concorrência" acima para o racional completo de

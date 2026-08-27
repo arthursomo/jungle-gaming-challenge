@@ -1,5 +1,5 @@
 import type { IncomingMessage } from 'node:http';
-import { Body, Controller, Get, NotFoundException, Param, Post, Query, Req } from '@nestjs/common';
+import { Body, Controller, Get, HttpCode, HttpStatus, NotFoundException, Param, Post, Query, Req } from '@nestjs/common';
 import { ConflictException } from '@nestjs/common';
 import { Inject } from '@nestjs/common';
 import { Money, MoneyProps } from '../../../domain/money/money';
@@ -134,6 +134,13 @@ export class WalletsController {
   }
 
   @Post(':walletId/reconciliation')
+  // 200, não o 201 padrão do Nest para POST — mesmo racional do
+  // `@HttpCode(HttpStatus.OK)` em `WageringController.submit()`: isto
+  // recalcula e relata um estado existente, não cria um recurso novo. Gap
+  // real encontrado pelo teste de carga (`test/load/run.ts`), não por
+  // inspeção — o harness assumia 200 e sinalizava toda reconciliação bem-
+  // sucedida como divergente, por checar o status errado.
+  @HttpCode(HttpStatus.OK)
   async reconcile(@Param('walletId') walletId: string): Promise<ReconcileWalletResult> {
     const result = await this.reconcileWalletUseCase.execute(walletId);
     if (!result) {
