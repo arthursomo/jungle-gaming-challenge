@@ -16,6 +16,10 @@ import { NoopAuthGuard } from './interfaces/http/auth/noop-auth.guard';
     // via DI em qualquer módulo/controller do app, sem precisar reimportar.
     LoggerModule.forRoot({
       pinoHttp: {
+        // `.env.example` já documentava `LOG_LEVEL` desde antes desta sessão,
+        // mas nada no código o lia — logger nenhum existia ainda para
+        // consumi-lo. Agora que existe, honra-o (default `info` se ausente).
+        level: process.env['LOG_LEVEL'] ?? 'info',
         // `genReqId` padrão do pino-http é um contador inteiro reiniciado a
         // cada processo — com 3+ réplicas rodando (seção 8), duas
         // requisições em instâncias diferentes colidiriam no mesmo id,

@@ -646,12 +646,32 @@ diretamente via `new X(...)` — nada disso tocou nenhum arquivo de teste;
 (só formata de um jeito menos compacto — sem consequência, nenhum teste
 faz asserção sobre saída de log).
 
+### Documentação — `README.md` e `ARCHITECTURE.md` (concluído, seção 14)
+
+`README.md` (setup, variáveis de ambiente, como subir com Docker, como
+rodar cada suíte de teste com as env vars certas, referência rápida da API
+com exemplos de `curl`, estrutura do projeto) e `ARCHITECTURE.md` (camadas,
+cada decisão não-óbvia com o porquê e a alternativa descartada, trade-offs e
+limitações conhecidas — incluindo duas honestamente reportadas nesta
+passada: `INSTANCE_ID` declarado no compose/`.env.example` mas nunca
+consumido por log/métrica, e `bun run test:load` sem `test/load/run.ts`
+implementado, o diferencial opcional da seção 14).
+
+Pequeno gap real encontrado e corrigido no processo, não só documentado:
+`LOG_LEVEL` estava em `.env.example` desde antes desta sessão mas nenhum
+logger existia para lê-lo — `app.module.ts` agora honra
+`process.env.LOG_LEVEL` na config do `pinoHttp` (default `'info'`).
+Verificado subindo o container de verdade (`docker logs` mostrando o nível
+default aplicado), não só por leitura do código.
+
+Autenticação: **decisão já tomada** — não implementar (vale 0 pontos na
+seção 14 do desafio). `NoopAuthGuard` já existe e está registrado
+globalmente como ponto de extensão (`src/interfaces/http/auth/`);
+documentada em `ARCHITECTURE.md`.
+
 ### Ainda não existe
-- `README.md` de setup e `ARCHITECTURE.md` de decisões.
-- Autenticação: **decisão já tomada** — não implementar (vale 0 pontos na
-  seção 14 do desafio). `NoopAuthGuard` já existe e está registrado
-  globalmente como ponto de extensão (`src/interfaces/http/auth/`);
-  documentar a decisão no `ARCHITECTURE.md` quando ele for escrito.
+Nada do escopo obrigatório (seção 14, 100 pontos) — só o diferencial
+opcional de teste de carga (`test:load`), ver `ARCHITECTURE.md`.
 
 ---
 
@@ -989,11 +1009,11 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
 | Testes | 10 | **Completo**: 80 unit + 32 integração + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
 | Observabilidade | 5 | **Completo**: métricas (`GET /metrics`, as 7 categorias mínimas) + logs estruturados em JSON correlacionados (`nestjs-pino`, `correlationId`/`messageId`/`transactionId`/`walletId`/`providerId`) — ver seção 3, ambos verificados contra Docker real |
-| Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
+| Documentação | 5 | **Completo**: `README.md` (setup, comandos, referência de API) + `ARCHITECTURE.md` (decisões, trade-offs, limitações conhecidas) — ver seção 3 |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** com os blocos de 70, 10 (testes) e 5
-(observabilidade) completos, o único gap real que resta é documentação:
-`README.md` (setup, como rodar, como testar) + `ARCHITECTURE.md` (decisões e
-seus porquês — praticamente já escrito, espalhado pelos comentários do
-código e por este arquivo; o trabalho aqui é consolidar, não descobrir).
+**Status**: todos os blocos do escopo obrigatório (95 dos 100 pontos, seção
+14) estão completos e verificados de ponta a ponta contra infraestrutura
+real. O único item que resta é o diferencial opcional de teste de carga
+(`bun run test:load`, seção 14 "Diferenciais opcionais") — não implementado,
+`test/load/run.ts` não existe, documentado como tal em `ARCHITECTURE.md`.
