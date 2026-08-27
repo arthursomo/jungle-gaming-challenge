@@ -725,6 +725,43 @@ Resultado da execução que gerou o relatório commitado
 590/590 replays de idempotência confirmados, 21/21 wallets reconciliadas
 sem divergência (incluindo a hot wallet, esgotada e nunca negativa).
 
+### Gap real encontrado e fechado: "migrations e constraints" sem teste automatizado
+
+Pedido explícito do candidato: "Não vamos sair do escopo do que está sendo
+pedido. Todos os testes obrigatórios foram feitos?" — relendo a seção 13
+item a item contra o repositório real (não de memória), a resposta era
+"quase": **"migrations e constraints"** (um dos 6 itens obrigatórios de
+"Integração") tinha sido verificado manualmente numa sessão anterior (via
+`psql` ad-hoc, antes de Docker estar disponível — ver seção 3, "Migrations"),
+mas isso nunca virou um arquivo de teste persistido e re-executável. Um gap
+real, não cosmético — fechado com
+`test/integration/database-constraints.spec.ts` (27 testes): uma tentativa
+de violação por SQL cru para CADA constraint das 6 migrations (todo CHECK,
+toda UNIQUE, a PK composta do inbox, e os 3 GRANTs restritos do role
+`wagering_runtime` no ledger — UPDATE/DELETE/TRUNCATE, todos negados),
+deliberadamente por FORA do domínio/ORM (nunca `Wallet.debit()`) — é
+exatamente esse cenário (um bug de aplicação futuro, um script de correção
+manual) que a restrição 9 da seção 5 pede para o SCHEMA descartar sozinho,
+não o código.
+
+**Achado à parte, não relacionado a constraints**: escrever este arquivo
+reproduziu um crash real e determinístico do Bun 1.3.14 no Windows —
+`panic(main thread): Segmentation fault`, sempre no mesmo teste, sempre
+depois de exatos 5000ms. Isolado em duas etapas: (1) trocar um `new Date()`
+vinculado como parâmetro de `pg.Client.query()` por um literal SQL `now()`
+reduziu a incidência mas não eliminou; (2) a causa real era
+`expect(promise).rejects.toMatchObject(...)` do próprio `bun:test` sobre uma
+Promise rejeitada por uma query do `pg` — trocar por um `try/catch` manual
+(o mesmo padrão já usado no resto do arquivo, nunca travou) eliminou o crash
+por completo, confirmado em 3 execuções seguidas. Registrado aqui como lição
+6.13 (seção 6) para não repetir: `expect().rejects` do `bun:test` não é
+confiável sobre uma rejeição vinda do driver `pg` neste ambiente
+(Bun 1.3.14, Windows) — usar `try/catch` manual nesses casos.
+
+Suíte agora: 80 unit + 59 integração (32 + 27 novos) + 4 concorrência + 1
+smoke test de 3 instâncias reais — todos os 8 itens da seção 13 (unidade,
+integração, concorrência) cobertos e verificados, sem exceção.
+
 ### Ainda não existe
 Nada do escopo do desafio, obrigatório ou diferencial opcional coberto
 nesta sessão.
@@ -992,6 +1029,26 @@ ser reembrulhadas — a correção foi reconhecer explicitamente o formato do
 passar sem alteração, em vez de assumir que "normalizar tudo" é sempre a
 escolha certa.
 
+### 6.13 `expect(promise).rejects` do `bun:test` pode travar o processo Bun sobre uma rejeição vinda do `pg`
+
+Reproduzido de forma determinística escrevendo
+`test/integration/database-constraints.spec.ts`: todo teste que usava
+`await expect(algumaQueryQueViolaConstraint()).rejects.toMatchObject({code:
+...})` travava por exatos 5000ms (o timeout padrão de teste do bun) e então
+derrubava o processo inteiro com `panic(main thread): Segmentation fault` —
+um crash do runtime, não do código (mensagem do próprio Bun). Isolado por
+eliminação: primeiro suspeitei de um `new Date()` vinculado como parâmetro
+de `pg.Client.query()` (trocado por um literal SQL `now()`, reduziu mas não
+eliminou); a causa real era o matcher `.rejects` em si — reescrever os
+mesmos testes com `try { await promise; throw ... } catch (error) {
+expect(error.code).toBe(...) }` (o padrão já usado no resto do arquivo, que
+nunca travou) eliminou o crash por completo, confirmado em 3 execuções
+seguidas (antes: crash determinístico em toda execução). Lição geral: neste
+ambiente (Bun 1.3.14, Windows), `expect().rejects`/`expect().resolves` sobre
+uma Promise que vem de uma biblioteca nativa/de I/O (aqui, `pg`) não é
+confiável — preferir `try/catch` manual, que já é o padrão usado no resto
+deste projeto para exatamente este tipo de asserção.
+
 ---
 
 ## 7. Como rodar localmente
@@ -1063,7 +1120,7 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 |---|---|---|
 | Correção financeira + Concorrência + Idempotência + Mensageria | 70 | **Completo**: domínio, infra, os 2 use cases, a API HTTP (wallets + wagering), o consumer SQS e os 2 workers (outbox publisher, reprocessamento de PENDING_REFERENCE) prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app` com os 3 componentes de fundo rodando) |
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
-| Testes | 10 | **Completo**: 80 unit + 32 integração + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
+| Testes | 10 | **Completo**: 80 unit + 59 integração (inclui `database-constraints.spec.ts`, todas as constraints do schema) + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
 | Observabilidade | 5 | **Completo**: métricas (`GET /metrics`, as 7 categorias mínimas) + logs estruturados em JSON correlacionados (`nestjs-pino`, `correlationId`/`messageId`/`transactionId`/`walletId`/`providerId`) — ver seção 3, ambos verificados contra Docker real |
 | Documentação | 5 | **Completo**: `README.md` (setup, comandos, referência de API) + `ARCHITECTURE.md` (decisões, trade-offs, limitações conhecidas) — ver seção 3 |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
