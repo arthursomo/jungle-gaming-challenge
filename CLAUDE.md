@@ -762,6 +762,60 @@ Suíte agora: 80 unit + 59 integração (32 + 27 novos) + 4 concorrência + 1
 smoke test de 3 instâncias reais — todos os 8 itens da seção 13 (unidade,
 integração, concorrência) cobertos e verificados, sem exceção.
 
+### Segunda rodada de revisão de qualidade — código morto e comentários stale
+
+Pedido explícito do candidato depois do projeto já fechado (100/100 +
+diferenciais): "checagem em todos os arquivos... código morto ou comentário
+sem sentido?". Detalhe completo em `REVISAO-QUALIDADE.md`, seção "Segunda
+rodada" — resumo aqui: `ReversalWouldCauseNegativeBalanceError` (classe
+nunca lançada, comentário afirmava ser o mecanismo real) e `Money.negate()`
+(nunca chamado fora do próprio teste, a MESMA alegação falsa repetida em 3
+arquivos sobre ser "a base do ROLLBACK" — o mecanismo real é
+`ledgerDirectionFor()` invertendo o enum `LedgerDirection`, nunca negando um
+valor) foram removidos. Dois comentários "`main.ts` ainda não existe"
+(verdade quando escritos, falso há muito tempo) foram corrigidos. Suíte de
+domínio: 80 → 79 (o teste de `negate()` saiu junto com o método).
+
+### Caminho `FAILED` — erro de infraestrutura agora é registrado, não só propagado
+
+Achado da mesma revisão, mas tratado à parte por ser uma decisão de design
+(não uma limpeza): `WagerTransaction.fail()` e
+`FailureCode.InfrastructurePermanentFailure` existiam, testados no domínio,
+mas nenhum use case/worker/consumer os invocava — um erro inesperado durante
+o processamento simplesmente propagava (rollback completo, sem nenhum
+registro do que aconteceu). Reportado ao usuário, que pediu para plugar o
+caminho em vez de remover a modelagem.
+
+`resolveAndApply()` virou um wrapper fino: a lógica de negócio real foi
+renomeada para `attemptResolveAndApply()`, e qualquer erro que escape dali
+(qualquer coisa que não seja `InsufficientBalanceError`/
+`WalletCurrencyMismatchError`, já traduzidos por `translateBalanceError()`)
+é capturado e vira `persistFailed()` — grava `FAILED` na MESMA transação SQL
+ainda aberta (não precisa reabrir nada), publica o novo evento
+`WagerTransactionFailed` (distinto de `WagerTransactionRejected` de
+propósito — um consumidor a jusante precisa diferenciar "regra de negócio"
+de "quebrou do nosso lado" sem inspecionar o failureCode), e devolve o novo
+outcome `'failed'`.
+
+**Caso extremo pego durante a implementação, não depois**: se o erro
+acontece DEPOIS de `markProcessed()`/`reject()` já terem rodado, o agregado
+em memória já está num status terminal — chamar `fail()` lançaria
+`InvalidTransactionStateError` em vez de gravar graciosamente.
+`persistFailed()` checa `transaction.isTerminal()` primeiro (método sem
+nenhum uso real até este ponto) e, se já terminal, deixa o erro ORIGINAL
+propagar em vez de mascará-lo. Testado com 2 testes de integração novos
+(monkey-patch de método público em repositório real, mesmo padrão de
+`worker-killed-before-ack.spec.ts`, contra Postgres de verdade): erro antes
+de `markProcessed()` → `FAILED` persistido corretamente; erro depois →
+propaga sem mascaramento, rollback completo. Suíte: 79 unit + 61 integração
+(59 + 2 novos) + 4 concorrência, 143/144 (o único skip é o smoke test de 3
+instâncias, esperado sem os containers `app*` no ar).
+
+HTTP: `WageringController.submit()` mapeia `'failed'` para 500 — o mesmo
+código que já sairia se a exceção tivesse propagado sem tratamento, mas
+agora com o envelope `{failureCode, message}` padrão e uma
+`WagerTransaction` `FAILED` auditável por trás, em vez de nada.
+
 ### Ainda não existe
 Nada do escopo do desafio, obrigatório ou diferencial opcional coberto
 nesta sessão.
@@ -1120,7 +1174,7 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 |---|---|---|
 | Correção financeira + Concorrência + Idempotência + Mensageria | 70 | **Completo**: domínio, infra, os 2 use cases, a API HTTP (wallets + wagering), o consumer SQS e os 2 workers (outbox publisher, reprocessamento de PENDING_REFERENCE) prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app` com os 3 componentes de fundo rodando) |
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
-| Testes | 10 | **Completo**: 80 unit + 59 integração (inclui `database-constraints.spec.ts`, todas as constraints do schema) + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
+| Testes | 10 | **Completo**: 79 unit + 61 integração (inclui `database-constraints.spec.ts` e os 2 testes do caminho `FAILED`) + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
 | Observabilidade | 5 | **Completo**: métricas (`GET /metrics`, as 7 categorias mínimas) + logs estruturados em JSON correlacionados (`nestjs-pino`, `correlationId`/`messageId`/`transactionId`/`walletId`/`providerId`) — ver seção 3, ambos verificados contra Docker real |
 | Documentação | 5 | **Completo**: `README.md` (setup, comandos, referência de API) + `ARCHITECTURE.md` (decisões, trade-offs, limitações conhecidas) — ver seção 3 |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |

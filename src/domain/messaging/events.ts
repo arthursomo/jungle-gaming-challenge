@@ -101,6 +101,55 @@ export class WagerTransactionRejected extends IntegrationEvent<WagerTransactionR
 }
 
 // ---------------------------------------------------------------------------
+// WagerTransactionFailed — status FAILED (falha de infraestrutura), nunca
+// REJECTED (regra de negócio). Evento distinto de propósito, não reaproveita
+// WagerTransactionRejected: um consumidor a jusante (analytics, alerta)
+// precisa poder diferenciar "o jogador não tinha saldo" de "algo quebrou do
+// nosso lado" sem precisar inspecionar o failureCode pra descobrir qual é.
+// ---------------------------------------------------------------------------
+
+export interface WagerTransactionFailedData {
+  transactionId: string;
+  providerId: string;
+  externalTransactionId: string;
+  walletId: string;
+  playerId: string;
+  kind: WagerTransactionKind;
+  money: MoneyProps;
+  failureCode: FailureCode;
+}
+
+export class WagerTransactionFailed extends IntegrationEvent<WagerTransactionFailedData> {
+  readonly eventType = 'WagerTransactionFailed';
+  readonly version = 1;
+
+  static from(transaction: WagerTransaction, ctx: EventContext): WagerTransactionFailed {
+    if (transaction.failureCode === undefined) {
+      throw new EventDataInvariantError(
+        'Cannot build WagerTransactionFailed for a transaction without failureCode — apply fail() first',
+      );
+    }
+
+    return new WagerTransactionFailed({
+      aggregateId: transaction.walletId,
+      correlationId: ctx.correlationId,
+      causationId: ctx.causationId,
+      occurredAt: transaction.processedAt ?? new Date(),
+      data: {
+        transactionId: transaction.id,
+        providerId: transaction.providerId,
+        externalTransactionId: transaction.externalTransactionId,
+        walletId: transaction.walletId,
+        playerId: transaction.playerId,
+        kind: transaction.kind,
+        money: transaction.money.toJSON(),
+        failureCode: transaction.failureCode,
+      },
+    });
+  }
+}
+
+// ---------------------------------------------------------------------------
 // WalletBalanceChanged — SOMENTE quando o saldo muda.
 // ---------------------------------------------------------------------------
 

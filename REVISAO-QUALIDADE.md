@@ -217,24 +217,51 @@ realidade que ele descrevia mudou.
 use case também é chamado pelo consumer SQS e pelo worker de
 PENDING_REFERENCE, nenhum dos quais passa pelo middleware HTTP).
 
-## 11. Achado reportado, não corrigido: um caminho de falha modelado mas nunca usado
+## 11. Achado reportado e depois resolvido: um caminho de falha modelado mas nunca usado
 
 **Arquivos:** `src/domain/wager-transaction/wager-transaction.ts` (`fail()`),
-`src/domain/wager-transaction/failure-code.ts` (`InfrastructurePermanentFailure`)
+`src/domain/wager-transaction/failure-code.ts` (`InfrastructurePermanentFailure`),
+`src/application/use-cases/process-wager-transaction.use-case.ts`,
+`src/domain/messaging/events.ts` (`WagerTransactionFailed`, novo),
+`src/interfaces/http/wagering/wagering.controller.ts`,
+`src/infrastructure/workers/pending-reference-reprocessor.worker.ts`
 
-Diferente dos achados acima, este não é um comentário errado — é uma
+Diferente dos achados acima, não era um comentário errado — era uma
 funcionalidade real, modelada e testada no domínio (`fail()` move a
 transação para o status terminal `FAILED`, distinto de `REJECTED`;
 `FailureCode.InfrastructurePermanentFailure` existe especificamente para
-isso), mas **nunca invocada por nenhum use case, worker ou consumer real**.
-Hoje, um erro de infraestrutura genuíno durante o processamento de uma
-`WagerTransaction` simplesmente propaga como exceção não tratada, em vez de
-marcar a transação como `FAILED` com um failureCode apropriado.
+isso), mas nunca invocada por nenhum use case, worker ou consumer real. Um
+erro de infraestrutura genuíno durante o processamento de uma
+`WagerTransaction` simplesmente propagava como exceção não tratada, sem
+deixar nenhum registro.
 
-Não decidi sozinho se isso é (a) um ponto de extensão intencionalmente
-deixado para o futuro, ou (b) modelagem esquecida que deveria ser removida
-por consistência — é uma decisão de design, não uma limpeza. Reportado para
-o usuário decidir; nenhuma mudança de código feita aqui.
+Reportado ao usuário em vez de decidido sozinho (era uma escolha de design,
+não uma limpeza) — a decisão foi **plugar o caminho**, não remover a
+modelagem. Implementação: `resolveAndApply()` virou um wrapper fino que
+captura qualquer erro que escape de `attemptResolveAndApply()` (a lógica de
+negócio real, renomeada) e chama `persistFailed()` — que grava a transação
+como `FAILED` na MESMA transação SQL ainda aberta (não precisa reabrir
+nada), publica um novo evento `WagerTransactionFailed`, e devolve um novo
+outcome `'failed'` do `ProcessWagerTransactionResult`.
+
+**Caso extremo encontrado e protegido durante a implementação**: se o erro
+acontecer DEPOIS de `markProcessed()`/`reject()` já terem rodado (ex.: falha
+ao inserir na outbox), o agregado em memória já reivindicou um status
+terminal — chamar `fail()` lançaria `InvalidTransactionStateError` (transição
+inválida a partir de estado terminal) em vez de gravar graciosamente.
+`persistFailed()` checa `transaction.isTerminal()` primeiro (método que,
+aliás, não tinha nenhum uso real até este ponto) e, se já terminal, deixa o
+erro ORIGINAL propagar em vez de mascará-lo com um erro de transição que não
+é a causa raiz — mesmo comportamento de "best effort" documentado no
+próprio código: se o erro em si for de conectividade com o banco, a
+tentativa de gravar `FAILED` também falha, e não tem como evitar isso.
+
+Testado com 2 testes de integração novos contra Postgres real (não mocks de
+verdade — monkey-patch de um método público, mesmo padrão já usado em
+`worker-killed-before-ack.spec.ts`): (1) erro antes de `markProcessed()` →
+`FAILED` persistido, saldo intocado, evento `WagerTransactionFailed`
+publicado; (2) erro DEPOIS de `markProcessed()` → erro original propaga sem
+mascaramento, rollback completo (nem a WagerTransaction persiste).
 
 ## Verificação após a segunda rodada
 

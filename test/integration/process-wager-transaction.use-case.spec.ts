@@ -317,6 +317,114 @@ describe('ProcessWagerTransactionUseCase', () => {
     });
   });
 
+  describe('FAILED — erro inesperado (não regra de negócio)', () => {
+    it('erro inesperado na resolução de referência marca a transação como FAILED, sem tocar o saldo', async () => {
+      const { walletId, playerId } = await createWallet('100.00');
+      const forkedEm = em.fork({ clear: true });
+
+      // Monkey-patch de propósito, não um mock de biblioteca de mock — mesmo
+      // padrão já usado em `worker-killed-before-ack.spec.ts` (sobrescrever
+      // `ack()`). Simula uma falha de infraestrutura genuína (não
+      // `InsufficientBalanceError`/`WalletCurrencyMismatchError`, que já têm
+      // seu próprio caminho de tradução) no meio do processamento de um
+      // REFUND — exatamente o tipo de erro que antes desta funcionalidade
+      // simplesmente propagava sem deixar nenhum registro.
+      const wagerTransactionRepository = new WagerTransactionRepository(forkedEm);
+      wagerTransactionRepository.findByProviderAndExternalId = async () => {
+        throw new Error('simulated infrastructure failure');
+      };
+
+      const useCase = new ProcessWagerTransactionUseCase(
+        forkedEm,
+        new WalletRepository(forkedEm),
+        wagerTransactionRepository,
+        new WalletLedgerEntryRepository(forkedEm),
+        new OutboxMessageRepository(),
+        new MetricsService(),
+      );
+
+      const result = await useCase.execute(
+        buildCommand({
+          walletId,
+          playerId,
+          kind: WagerTransactionKind.Refund,
+          amount: '40.00',
+          referenceExternalTransactionId: `ref-${randomUUID()}`,
+        }),
+      );
+
+      expect(result.outcome).toBe('failed');
+      if (result.outcome === 'failed') {
+        expect(result.failureCode).toBe(FailureCode.InfrastructurePermanentFailure);
+      }
+
+      const verifyEm = em.fork();
+      // Saldo intocado — o erro aconteceu ANTES de qualquer débito/crédito.
+      const walletRow = await verifyEm.findOne(WalletOrmEntity, { id: walletId });
+      expect(walletRow?.balance).toBe('100.00');
+      expect(walletRow?.version).toBe(1);
+
+      const txRow = await verifyEm.findOne(WagerTransactionOrmEntity, { walletId });
+      expect(txRow?.status).toBe('FAILED');
+      expect(txRow?.failureCode).toBe(FailureCode.InfrastructurePermanentFailure);
+
+      const outboxRows = await verifyEm.find(OutboxMessageOrmEntity, { aggregateId: walletId });
+      expect(outboxRows.map((row) => row.eventType)).toEqual(['WagerTransactionFailed']);
+    });
+
+    it('erro inesperado DEPOIS de markProcessed() propaga o erro original, não mascara como transição de estado inválida', async () => {
+      const { walletId, playerId } = await createWallet('100.00');
+      const forkedEm = em.fork({ clear: true });
+
+      // `outboxRepository.insert()` só é chamado DEPOIS de
+      // `transaction.markProcessed()` no fluxo de BET — força exatamente o
+      // caso extremo que `persistFailed()` precisa detectar via
+      // `transaction.isTerminal()`: o agregado em memória já reivindicou um
+      // status terminal (PROCESSED) quando o erro acontece, então chamar
+      // `fail()` lançaria `InvalidTransactionStateError` em vez de gravar
+      // graciosamente — o comportamento correto é deixar o erro ORIGINAL
+      // propagar (rollback normal), não mascará-lo.
+      const outboxRepository = new OutboxMessageRepository();
+      outboxRepository.insert = async () => {
+        throw new Error('simulated infrastructure failure after markProcessed()');
+      };
+
+      const useCase = new ProcessWagerTransactionUseCase(
+        forkedEm,
+        new WalletRepository(forkedEm),
+        new WagerTransactionRepository(forkedEm),
+        new WalletLedgerEntryRepository(forkedEm),
+        outboxRepository,
+        new MetricsService(),
+      );
+
+      // `try/catch` manual, não `expect(promise).rejects` — lição 6.13 do
+      // `CLAUDE.md`: o matcher `.rejects` já travou o processo Bun de forma
+      // determinística neste ambiente (Bun 1.3.14, Windows) sobre uma
+      // rejeição vinda de I/O real; mais seguro evitar por completo aqui.
+      let caughtError: unknown;
+      try {
+        await useCase.execute(buildCommand({ walletId, playerId, amount: '30.00' }));
+      } catch (error) {
+        caughtError = error;
+      }
+      expect(caughtError).toBeInstanceOf(Error);
+      expect((caughtError as Error).message).toBe('simulated infrastructure failure after markProcessed()');
+
+      // A transação SQL inteira deu rollback — nem a WagerTransaction, nem
+      // o débito, nem o ledger persistiram. Não há "meio termo" possível
+      // aqui (é exatamente a limitação "best effort" documentada em
+      // `resolveAndApply()`).
+      const verifyEm = em.fork();
+      const walletRow = await verifyEm.findOne(WalletOrmEntity, { id: walletId });
+      expect(walletRow?.balance).toBe('100.00');
+      expect(walletRow?.version).toBe(1);
+
+      const txRows = await verifyEm.find(WagerTransactionOrmEntity, { walletId });
+      expect(txRows).toHaveLength(0);
+    });
+  });
+
   describe('Validação de wallet', () => {
     it('devolve walletNotFound sem criar nenhuma WagerTransaction', async () => {
       const walletId = randomUUID();

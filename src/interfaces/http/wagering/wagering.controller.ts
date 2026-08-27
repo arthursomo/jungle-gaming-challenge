@@ -138,6 +138,17 @@ export class WageringController {
         return this.toSubmitResponse(result.transaction, await this.currentBalance(result.transaction.walletId), false, result.failureCode);
       }
 
+      case 'failed': {
+        // 500, não 422 — isto não é uma regra de negócio que o provedor
+        // violou (como `rejected`), é um erro inesperado do nosso lado. O
+        // mesmo código que já sairia se a exceção tivesse propagado até o
+        // `HttpExceptionFilter` sem tratamento — a diferença é que agora
+        // existe uma `WagerTransaction` FAILED persistida e auditável por
+        // trás, em vez de nada.
+        res.status(HttpStatus.INTERNAL_SERVER_ERROR);
+        return this.toSubmitResponse(result.transaction, await this.currentBalance(result.transaction.walletId), false, result.failureCode);
+      }
+
       case 'pendingReference': {
         res.status(HttpStatus.ACCEPTED);
         return this.toSubmitResponse(result.transaction, await this.currentBalance(result.transaction.walletId), false);

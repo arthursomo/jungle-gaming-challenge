@@ -17,6 +17,7 @@ import { InsufficientBalanceError, WalletCurrencyMismatchError } from '../../dom
 import { EventContext } from '../../domain/messaging/integration-event';
 import { OutboxMessage } from '../../domain/messaging/outbox-message';
 import {
+  WagerTransactionFailed,
   WagerTransactionPendingReference,
   WagerTransactionProcessed,
   WagerTransactionRejected,
@@ -78,14 +79,22 @@ export interface ProcessWagerTransactionCommand {
 
 /**
  * `outcome` (não `kind`, que já significa outra coisa em `WagerTransactionKind`
- * neste domínio) discrimina os 7 desfechos possíveis do algoritmo da seção 5:
- * os 3 primeiros persistem uma WagerTransaction nova; os 2 seguintes são
+ * neste domínio) discrimina os 8 desfechos possíveis do algoritmo da seção 5:
+ * os 4 primeiros persistem uma WagerTransaction nova; os 2 seguintes são
  * caminhos de idempotência que não tocam o banco de novo; os 2 últimos são
  * validação de wallet, anteriores a qualquer persistência.
+ *
+ * `failed` é distinto de `rejected`: `rejected` é uma regra de NEGÓCIO (saldo
+ * insuficiente, referência inválida — o provedor fez algo que a regra não
+ * permite); `failed` é um erro inesperado — bug, invariante violada, algo que
+ * não deveria acontecer — capturado e registrado como `FAILED`
+ * (`FailureCode.InfrastructurePermanentFailure`) em vez de deixar a exceção
+ * propagar sem deixar rastro. Ver `resolveAndApply()`.
  */
 export type ProcessWagerTransactionResult =
   | { outcome: 'processed'; transaction: WagerTransaction }
   | { outcome: 'rejected'; transaction: WagerTransaction; failureCode: FailureCode }
+  | { outcome: 'failed'; transaction: WagerTransaction; failureCode: FailureCode }
   | { outcome: 'pendingReference'; transaction: WagerTransaction }
   | { outcome: 'idempotentReplay'; transaction: WagerTransaction }
   | { outcome: 'idempotencyConflict'; idempotencyKey: string }
@@ -175,6 +184,12 @@ export class ProcessWagerTransactionUseCase {
     switch (result.outcome) {
       case 'rejected':
         this.logger.warn({ ...context, failureCode: result.failureCode }, 'Wager transaction rejected');
+        break;
+      case 'failed':
+        // `.error()`, não `.warn()` como `rejected` — isto é um bug ou uma
+        // falha de infraestrutura genuína, não uma regra de negócio comum.
+        // Vale investigação, não só métrica.
+        this.logger.error({ ...context, failureCode: result.failureCode }, 'Wager transaction failed unexpectedly');
         break;
       case 'pendingReference':
         this.logger.log(context, 'Wager transaction awaiting reference resolution');
@@ -334,11 +349,41 @@ export class ProcessWagerTransactionUseCase {
   /**
    * Núcleo compartilhado entre `execute()` (transação nova, recém-criada em
    * memória) e `retryPendingReference()` (transação já existente, carregada
-   * do banco em `PENDING_REFERENCE`) — resolve referência quando aplicável
-   * (regras 2-5, seção 7) e aplica o efeito de saldo. A `wallet` já vem
-   * travada (`findByIdForUpdate`) pelo chamador nos dois casos.
+   * do banco em `PENDING_REFERENCE`). Só um wrapper de captura — a lógica de
+   * negócio real vive em `attemptResolveAndApply()`.
+   *
+   * Qualquer erro que escape dali NÃO é um dos dois já traduzidos por
+   * `translateBalanceError()` (esses viram `persistRejected` sem lançar) —
+   * é um bug real, uma invariante violada, algo genuinamente inesperado.
+   * Antes desta captura, esse erro simplesmente propagava: a transação SQL
+   * inteira dava ROLLBACK (nada persistia) e o chamador via um 500 genérico
+   * (HTTP) ou um retry silencioso sem fim (SQS/worker) — sem nenhum registro
+   * de que aquela tentativa específica falhou. Capturar AQUI, ainda DENTRO
+   * da mesma transação (que não deu rollback ainda, porque a exceção não
+   * saiu do callback de `em.transactional()`), permite gravar a transação
+   * como `FAILED` atomicamente, com o mesmo `trxEm` — o mesmo padrão de
+   * `persistRejected()`, só que para o caso "não é regra de negócio".
+   *
+   * "Best effort", não uma garantia universal: se o PRÓPRIO erro for de
+   * conectividade com o banco (não algo que dá pra gravar), a chamada a
+   * `persistFailed()` abaixo também vai falhar, e aí sim propaga de
+   * verdade — não existe como registrar uma falha usando a mesma
+   * infraestrutura que acabou de falhar.
    */
   private async resolveAndApply(
+    trxEm: EntityManager,
+    wallet: Wallet,
+    transaction: WagerTransaction,
+    eventContext: EventContext,
+  ): Promise<ProcessWagerTransactionResult> {
+    try {
+      return await this.attemptResolveAndApply(trxEm, wallet, transaction, eventContext);
+    } catch (error) {
+      return this.persistFailed(trxEm, transaction, error, eventContext);
+    }
+  }
+
+  private async attemptResolveAndApply(
     trxEm: EntityManager,
     wallet: Wallet,
     transaction: WagerTransaction,
@@ -456,6 +501,53 @@ export class ProcessWagerTransactionUseCase {
       OutboxMessage.enqueue(WagerTransactionRejected.from(transaction, eventContext)),
     );
     return { outcome: 'rejected', transaction, failureCode };
+  }
+
+  /**
+   * Chamado de `resolveAndApply()` quando algo inesperado escapa de
+   * `attemptResolveAndApply()` — nunca diretamente pelo fluxo normal. Ver o
+   * comentário completo em `resolveAndApply()` sobre por que isso é seguro
+   * (ainda dentro da mesma transação SQL) e por que é "best effort" (se o
+   * próprio erro for de conectividade, este `save`/`insert` também falha, e
+   * a exceção original propaga de verdade — não tem como evitar isso).
+   */
+  private async persistFailed(
+    trxEm: EntityManager,
+    transaction: WagerTransaction,
+    error: unknown,
+    eventContext: EventContext,
+  ): Promise<ProcessWagerTransactionResult> {
+    if (transaction.isTerminal()) {
+      // O erro aconteceu DEPOIS de `markProcessed()`/`reject()` já terem
+      // rodado (ex.: falha ao inserir na outbox, já com o agregado em
+      // memória marcado PROCESSED/REJECTED) — `fail()` lançaria
+      // `InvalidTransactionStateError` (transição inválida a partir de um
+      // estado terminal). Não existe como registrar "FAILED" sem violar
+      // essa invariante; repropaga o erro ORIGINAL (rollback normal, o
+      // mesmo comportamento de antes desta função existir) em vez de
+      // mascará-lo com um erro de transição de estado que não é a causa
+      // raiz de nada.
+      throw error;
+    }
+
+    const failureCode = FailureCode.InfrastructurePermanentFailure;
+    transaction.fail(failureCode);
+    await this.wagerTransactionRepository.save(trxEm, transaction);
+    await this.outboxRepository.insert(
+      trxEm,
+      OutboxMessage.enqueue(WagerTransactionFailed.from(transaction, eventContext)),
+    );
+    // O stack trace vai pro log (detalhe de depuração real), nunca pro
+    // evento de integração nem pra resposta ao chamador (seção 12: sem
+    // vazar detalhe interno) — o evento e o `failureCode` já dizem o
+    // suficiente pra quem consome de fora.
+    this.logger.error(
+      { transactionId: transaction.id, walletId: transaction.walletId },
+      `Unexpected error while processing wager transaction — marked as FAILED: ${
+        error instanceof Error ? error.stack : String(error)
+      }`,
+    );
+    return { outcome: 'failed', transaction, failureCode };
   }
 
   /**

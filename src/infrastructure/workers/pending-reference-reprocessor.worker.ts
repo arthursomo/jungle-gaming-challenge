@@ -168,6 +168,12 @@ export class PendingReferenceReprocessorWorker implements OnApplicationBootstrap
             this.logger.warn({ ...logContext, failureCode: result.failureCode }, 'Pending-reference retry rejected');
           } else if (result.outcome === 'processed') {
             this.logger.log(logContext, 'Pending-reference retry resolved and processed');
+          } else if (result.outcome === 'failed') {
+            // Erro inesperado (não regra de negócio) durante o retry — já
+            // persistido como FAILED por `resolveAndApply()`; aqui é só o
+            // sinal de que ESTE ciclo do worker encontrou isso, pro operador
+            // não precisar caçar entre milhares de linhas de "Reprocessed N".
+            this.logger.error({ ...logContext, failureCode: result.failureCode }, 'Pending-reference retry failed unexpectedly');
           }
         }
 
