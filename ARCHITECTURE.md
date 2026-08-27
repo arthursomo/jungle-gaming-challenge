@@ -280,6 +280,15 @@ Corrigido com `@HttpCode(HttpStatus.OK)`.
 
 ## Trade-offs e limitações conhecidas
 
+- **Ledger de partidas dobradas (*double-entry bookkeeping*) não foi
+  implementado** — a seção 6.4 do desafio lista isso explicitamente como
+  "diferencial opcional, não requisito". Decisão consciente de escopo, não
+  uma omissão: seria uma mudança estrutural no modelo de ledger já 100%
+  testado (exigiria uma conta contrapartida e sempre um PAR de lançamentos
+  balanceados por operação, não um lançamento por wallet como hoje), com
+  risco real de desestabilizar algo já verificado de ponta a ponta, por um
+  ganho marginal de pontos opcionais. O único diferencial opcional
+  implementado nesta entrega foi o teste de carga (seção abaixo).
 - **`INSTANCE_ID`** é definido por réplica no `docker-compose.yml` e
   documentado no `.env.example`, mas não é consumido por nenhum log ou
   métrica hoje — o `hostname` que o pino já inclui em cada linha JSON cobre

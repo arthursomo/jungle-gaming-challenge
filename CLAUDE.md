@@ -725,6 +725,29 @@ Resultado da execução que gerou o relatório commitado
 590/590 replays de idempotência confirmados, 21/21 wallets reconciliadas
 sem divergência (incluindo a hot wallet, esgotada e nunca negativa).
 
+**Re-executado depois de mudanças posteriores** (caminho `FAILED`, limpeza de
+código morto da revisão de qualidade) para confirmar que o diferencial
+continua funcionando com o código atual, não só no momento em que foi
+escrito — pedido explícito do candidato ("os diferenciais também estão
+aplicados e atualizados?"). Segundo relatório em `test/load/results/` (rodado
+contra os 3 containers reconstruídos do zero): 21/21 reconciliadas, 485/485
+replays confirmados, 0 erros inesperados — mesmo resultado, mesma limitação
+honesta de capacidade da outbox sob carga sustentada. Os dois relatórios
+ficam commitados como registros de execuções reais distintas, não um
+substituindo o outro.
+
+### Diferencial descartado, agora documentado — partidas dobradas
+
+A seção 6.4 do desafio lista *double-entry bookkeeping* como "diferencial
+opcional, não requisito". Discutido explicitamente com o candidato (seção 0)
+e descartado por decisão de escopo: seria uma mudança estrutural no modelo
+de ledger já 100% testado (conta contrapartida + par de lançamentos
+balanceados por operação, não um lançamento por wallet como hoje), com risco
+real de desestabilizar algo verificado de ponta a ponta por um ganho
+marginal de pontos opcionais. Só ficou faltando registrar a decisão em
+`ARCHITECTURE.md` (agora feito) — sem isso, a ausência pareceria uma
+omissão, não uma escolha.
+
 ### Gap real encontrado e fechado: "migrations e constraints" sem teste automatizado
 
 Pedido explícito do candidato: "Não vamos sair do escopo do que está sendo
