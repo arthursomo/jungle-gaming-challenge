@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import type { IncomingMessage } from 'node:http';
 import {
   BadRequestException,
   Body,
@@ -12,6 +12,7 @@ import {
   NotFoundException,
   Param,
   Post,
+  Req,
   Res,
 } from '@nestjs/common';
 import { Money, MoneyProps } from '../../../domain/money/money';
@@ -75,6 +76,7 @@ export class WageringController {
     @Headers('idempotency-key') idempotencyKey: string | undefined,
     @Body() body: SubmitWagerTransactionRequestDto,
     @Res({ passthrough: true }) res: MinimalStatusSettableResponse,
+    @Req() req: IncomingMessage,
   ): Promise<SubmitWagerTransactionResponseDto> {
     if (!idempotencyKey) {
       // Não é um DomainError (é uma exigência de transporte HTTP, seção 9,
@@ -104,7 +106,9 @@ export class WageringController {
       kind: body.kind as ExternallySubmittableWagerTransactionKind,
       money,
       referenceExternalTransactionId: body.referenceExternalTransactionId,
-      correlationId: randomUUID(),
+      // Mesmo `req.id` do pino-http, não um `randomUUID()` à parte — ver o
+      // comentário equivalente em `WalletsController.openWallet()`.
+      correlationId: String(req.id),
     });
 
     switch (result.outcome) {

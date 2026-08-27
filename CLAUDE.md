@@ -574,14 +574,79 @@ de hook do bun test, também 5s) — corrigidos com timeouts explícitos, não
 descobertos por este trabalho de métricas em si, mas achados por rodar a
 suíte de novo depois de qualquer lote de edições, como manda a seção 0.
 
+### Logs estruturados em JSON — `nestjs-pino` (concluído, seção 12)
+
+`src/app.module.ts` importa `LoggerModule.forRoot({ pinoHttp: {...} })` e
+`src/main.ts` faz `app.useLogger(app.get(Logger))` (com `bufferLogs: true`
+no `NestFactory.create()`, o par documentado pelo próprio nestjs-pino).
+
+**Descoberta que definiu o design inteiro** (lida em
+`@nestjs/common/services/logger.service.js`, não assumida): `Logger.log()/
+error()/...` de QUALQUER `new Logger(contexto)` já existente no código —
+consumer, os 2 workers, os 2 use cases que já logavam algo — delega para uma
+referência ESTÁTICA (`Logger.staticInstanceRef`) compartilhada por TODAS as
+instâncias da classe. Isso significa que `app.useLogger()` upgrada TODO log
+já escrito no projeto para JSON estruturado sem tocar em nenhum desses
+arquivos — só os pontos onde valia a pena acrescentar os campos de
+correlação (`correlationId`/`messageId`/`transactionId`/`walletId`/
+`providerId`) precisaram de edição.
+
+**Correlação HTTP unificada com o log de acesso, não um id paralelo**:
+`genReqId` (config do pino-http) honra um `x-correlation-id` de entrada ou
+gera `randomUUID()` — nunca o contador inteiro padrão do pino-http (reinicia
+a cada processo; com 3+ réplicas, colidiria entre instâncias). Os dois
+handlers de escrita (`WalletsController.openWallet()`,
+`WageringController.submit()`) leem esse MESMO `req.id` (via `@Req() req:
+IncomingMessage` — o campo `.id` existe por causa da augmentation de módulo
+ambiente que o próprio `pino-http/index.d.ts` declara para `http.IncomingMessage`)
+e passam como `correlationId` do `EventContext`, em vez de um `randomUUID()`
+desacoplado como antes — o mesmo id aparece no log de acesso automático
+(`"msg":"request completed"`) E no log de negócio (`"msg":"Wager transaction
+rejected"`), verificado batendo as duas linhas de log lado a lado contra o
+container real.
+
+**`quietReqLogger: true` foi uma correção, não a config inicial**: sem essa
+opção (confirmado lendo `pino-http/logger.js`), o logger ambiente que o
+`AsyncLocalStorage` do nestjs-pino propaga para QUALQUER log emitido durante
+uma requisição carrega o objeto `req` INTEIRO (headers, IP, url) de novo em
+cada linha — só a linha dedicada de "request completed" deveria ter esse
+detalhe. `customAttributeKeys: { reqId: 'correlationId' }` sozinho não
+resolve isso (só renomeia um campo que só existe com `quietReqLogger`
+ativo) — descoberto testando contra o container real e vendo o `req`
+duplicado em toda linha, não por inspeção do código.
+
+**Sem dados sensíveis/payload financeiro** (exigência explícita da seção
+12): o serializer padrão do pino-http nunca inclui o corpo da requisição
+(só método/url/headers/status) — nenhum `money`/saldo passa pelo log
+automático de acesso. Nos logs de negócio adicionados manualmente (use case
+principal, os 2 workers, o consumer, `ReconcileWalletUseCase`), só ids
+(`correlationId`/`messageId`/`transactionId`/`walletId`/`providerId`) e
+`failureCode` — nunca `command.money`. A única exceção deliberada é o log de
+divergência de `ReconcileWalletUseCase` (saldo armazenado vs. calculado):
+expor os TRÊS valores ali é o propósito inteiro daquele alerta, não um
+payload de requisição vazando.
+
+**Verificado de ponta a ponta contra o container real**, não só compilado:
+`docker logs` confirmando (1) bootstrap inteiro em JSON desde a primeira
+linha (graças ao `bufferLogs`), (2) `POST /wagering/transactions` com saldo
+insuficiente produzindo `{correlationId, providerId, walletId,
+transactionId, failureCode, msg:"Wager transaction rejected"}` com o MESMO
+`correlationId` da linha de acesso HTTP correspondente, (3) uma mensagem SQS
+real enviada com `@aws-sdk/client-sqs` direto para a fila do LocalStack,
+reentregue com o mesmo `messageId`, produzindo `{correlationId, messageId,
+walletId, providerId, msg:"Message already processed..."}` no consumer
+rodando dentro do container. `docker compose stop app` continua em ~3s
+(shutdown gracioso não regrediu).
+
+Como nenhum teste (`test/integration`, `test/concurrency`) instancia
+`AppModule`/`NestFactory` — todos constroem use cases/workers/consumer
+diretamente via `new X(...)` — nada disso tocou nenhum arquivo de teste;
+`Logger.staticInstanceRef` continua o `ConsoleLogger` padrão durante
+`bun test`, que já lida com objetos como primeiro argumento sem quebrar
+(só formata de um jeito menos compacto — sem consequência, nenhum teste
+faz asserção sobre saída de log).
+
 ### Ainda não existe
-- Logs estruturados em JSON com `correlationId`/`messageId`/`transactionId`/
-  `walletId`/`providerId` (seção 12, seção "obrigatório", distinta de
-  métricas) — `nestjs-pino`/`pino-http` já são dependências instaladas mas
-  nunca configuradas. Os logs estruturados que já existem (query logs do
-  MikroORM, eventos de negócio por outcome, divergências de reconciliação)
-  são o formato padrão do `Logger` do Nest, não JSON com esses campos
-  correlacionados.
 - `README.md` de setup e `ARCHITECTURE.md` de decisões.
 - Autenticação: **decisão já tomada** — não implementar (vale 0 pontos na
   seção 14 do desafio). `NoopAuthGuard` já existe e está registrado
@@ -923,14 +988,12 @@ commit inicial reúne tudo que já existia até aquele ponto de uma vez só.
 | Correção financeira + Concorrência + Idempotência + Mensageria | 70 | **Completo**: domínio, infra, os 2 use cases, a API HTTP (wallets + wagering), o consumer SQS e os 2 workers (outbox publisher, reprocessamento de PENDING_REFERENCE) prontos, testados e verificados de ponta a ponta (HTTP real + LocalStack real + `docker compose up/stop app` com os 3 componentes de fundo rodando) |
 | Modelagem/arquitetura | 10 | Em bom caminho — domínio limpo, ports/adapters, sem vazamento de ORM, camada HTTP fina, consumer e workers também finos (só orquestração, lógica de negócio centralizada no use case) |
 | Testes | 10 | **Completo**: 80 unit + 32 integração + 4 concorrência (`test/concurrency/`, seção 13 inteira coberta, ver seção 3) + 1 smoke test de 3 instâncias reais |
-| Observabilidade | 5 | **Métricas completas** (`GET /metrics`, seção 12, ver seção 3 — as 7 categorias mínimas exigidas, verificadas contra Docker real) + logs estruturados do Nest já existentes como efeito colateral; falta só logs JSON correlacionados (`nestjs-pino`, instalado mas não configurado) |
+| Observabilidade | 5 | **Completo**: métricas (`GET /metrics`, as 7 categorias mínimas) + logs estruturados em JSON correlacionados (`nestjs-pino`, `correlationId`/`messageId`/`transactionId`/`walletId`/`providerId`) — ver seção 3, ambos verificados contra Docker real |
 | Documentação | 5 | `CHALLENGE-README.md` e este `CLAUDE.md` existem; `README.md` (setup) e `ARCHITECTURE.md` (decisões) ainda não foram escritos — serão o resumo de tudo que está documentado em comentário espalhado pelo código + neste arquivo |
 | Autenticação | 0 | Decisão tomada: não implementar; `NoopAuthGuard` já existe como ponto de extensão documentado |
 
-**Ordem sugerida a partir daqui:** com os blocos de 70, 10 (testes) e a
-maior parte de observabilidade completos, os gaps reais que restam são: (1)
-logs estruturados em JSON correlacionados (`nestjs-pino`/`pino-http`, seção
-12 — distinto de métricas, que já está pronto); (2) `README.md` (setup, como
-rodar, como testar) + `ARCHITECTURE.md` (decisões e seus porquês —
-praticamente já escrito, espalhado pelos comentários do código e por este
-arquivo; o trabalho aqui é consolidar, não descobrir).
+**Ordem sugerida a partir daqui:** com os blocos de 70, 10 (testes) e 5
+(observabilidade) completos, o único gap real que resta é documentação:
+`README.md` (setup, como rodar, como testar) + `ARCHITECTURE.md` (decisões e
+seus porquês — praticamente já escrito, espalhado pelos comentários do
+código e por este arquivo; o trabalho aqui é consolidar, não descobrir).

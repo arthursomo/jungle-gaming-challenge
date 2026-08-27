@@ -135,18 +135,40 @@ export class PendingReferenceReprocessorWorker implements OnApplicationBootstrap
             // é um bug real; pula esta transação em vez de derrubar o lote
             // inteiro (as outras linhas reivindicadas continuam válidas).
             this.logger.error(
-              `Invariant violation: wallet "${transaction.walletId}" not found while reprocessing pending reference "${transaction.id}"`,
+              { walletId: transaction.walletId, transactionId: transaction.id, providerId: transaction.providerId },
+              'Invariant violation: wallet not found while reprocessing pending reference',
             );
             continue;
           }
 
           const expired = now.getTime() - transaction.createdAt.getTime() > REFERENCE_TTL_MS;
           const eventContext: EventContext = { correlationId: transaction.id };
+          const logContext = {
+            correlationId: transaction.id,
+            transactionId: transaction.id,
+            walletId: transaction.walletId,
+            providerId: transaction.providerId,
+          };
 
           this.metrics.incrementRetry('pending_reference_reprocessor');
-          await this.processWagerTransactionUseCase.retryPendingReference(trxEm, wallet, transaction, eventContext, {
-            expired,
-          });
+          const result = await this.processWagerTransactionUseCase.retryPendingReference(
+            trxEm,
+            wallet,
+            transaction,
+            eventContext,
+            { expired },
+          );
+
+          // Igual ao `logOutcome` de `ProcessWagerTransactionUseCase.execute()`:
+          // só os desfechos que mudam de estado valem uma linha própria.
+          // `pendingReference` de novo (referência ainda não apareceu)
+          // não é notícia — é só mais uma tentativa que vai se repetir no
+          // próximo ciclo, sem sinal novo para quem lê o log.
+          if (result.outcome === 'rejected') {
+            this.logger.warn({ ...logContext, failureCode: result.failureCode }, 'Pending-reference retry rejected');
+          } else if (result.outcome === 'processed') {
+            this.logger.log(logContext, 'Pending-reference retry resolved and processed');
+          }
         }
 
         return pendingTransactions.length;

@@ -1,5 +1,5 @@
-import { randomUUID } from 'node:crypto';
-import { Body, Controller, Get, NotFoundException, Param, Post, Query } from '@nestjs/common';
+import type { IncomingMessage } from 'node:http';
+import { Body, Controller, Get, NotFoundException, Param, Post, Query, Req } from '@nestjs/common';
 import { ConflictException } from '@nestjs/common';
 import { Inject } from '@nestjs/common';
 import { Money, MoneyProps } from '../../../domain/money/money';
@@ -50,7 +50,10 @@ export class WalletsController {
   ) {}
 
   @Post()
-  async openWallet(@Body() body: OpenWalletRequestDto): Promise<WalletResponseDto> {
+  async openWallet(
+    @Body() body: OpenWalletRequestDto,
+    @Req() req: IncomingMessage,
+  ): Promise<WalletResponseDto> {
     // Money.from() valida formato/moeda/não-negatividade — erros viram
     // DomainValidationError, traduzidos para 400 pelo DomainErrorFilter.
     const initialBalance = Money.from(body.initialBalance);
@@ -58,7 +61,13 @@ export class WalletsController {
     const result = await this.openWalletUseCase.execute({
       playerId: body.playerId,
       initialBalance,
-      correlationId: randomUUID(),
+      // Reusa o `req.id` que o pino-http já gerou pra esta requisição
+      // (seção 12: `correlationId` nos logs) em vez de um `randomUUID()`
+      // desacoplado — assim o log de acesso automático (`GET`/`POST ...
+      // 200 - Xms`, com `correlationId`) e o `EventContext.correlationId`
+      // que acaba nos eventos da outbox são o MESMO id, não dois
+      // identificadores paralelos e não correlacionáveis entre si.
+      correlationId: String(req.id),
     });
 
     if (result.outcome === 'alreadyExists') {

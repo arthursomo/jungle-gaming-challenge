@@ -22,8 +22,7 @@ export interface ReconcileWalletResult {
  * partir do ledger (a fonte de verdade auditável, seção 6.4) e compara com o
  * saldo armazenado na `Wallet`. Puramente de LEITURA: a seção 9 é explícita
  * que "divergências não são corrigidas silenciosamente" — este use case
- * nunca escreve nada, só relata (e loga, quando inconsistente; métricas
- * ainda não existem — seção 12 — mas o log já é o primeiro passo).
+ * nunca escreve nada, só relata (e loga, quando inconsistente).
  */
 @Injectable()
 export class ReconcileWalletUseCase {
@@ -51,8 +50,15 @@ export class ReconcileWalletUseCase {
     const consistent = difference.isZero();
 
     if (!consistent) {
+      // As três quantias vão no texto da mensagem, não como campos
+      // estruturados à parte — este É o log cujo propósito inteiro é expor
+      // um saldo divergente para investigação (seção 9); omiti-las tornaria
+      // o próprio alerta inútil. Isso não é o mesmo que logar um payload
+      // financeiro de uma requisição (seção 12) — é um valor computado,
+      // reportado deliberadamente.
       this.logger.error(
-        `Wallet "${walletId}" balance mismatch: stored=${wallet.balance.toString()} calculated=${calculatedBalance.toString()} difference=${difference.toString()} (checked ${checkedEntries} ledger entries)`,
+        { walletId },
+        `Wallet balance mismatch: stored=${wallet.balance.toString()} calculated=${calculatedBalance.toString()} difference=${difference.toString()} (checked ${checkedEntries} ledger entries)`,
       );
     }
 

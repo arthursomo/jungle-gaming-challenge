@@ -115,6 +115,9 @@ export class OutboxPublisherWorker implements OnApplicationBootstrap, OnApplicat
             this.metrics.observeOutboxPublishLagSeconds((now.getTime() - message.occurredAt.getTime()) / 1000);
           } catch (error) {
             this.logger.warn(
+              // `aggregateId` é o `walletId` (comentário acima) — seção 12
+              // pede `walletId` correlacionado, não um campo novo por baixo.
+              { walletId: message.aggregateId },
               `Failed to publish outbox message "${message.id}" (event ${message.eventType}, attempt ${
                 message.attempts + 1
               }) — scheduling retry: ${error instanceof Error ? error.message : String(error)}`,

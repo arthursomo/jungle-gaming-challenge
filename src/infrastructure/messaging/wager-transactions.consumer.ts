@@ -54,6 +54,25 @@ function requireEnv(name: string): string {
   return value;
 }
 
+/**
+ * Campos de correlação exigidos pela seção 12 (`messageId`, `walletId`,
+ * `providerId`, `correlationId`) — extraídos uma vez por envelope e passados
+ * como primeiro argumento (objeto) para o logger, nunca o payload inteiro
+ * (`envelope.data` inclui `money`, que não deve ir para os logs). `messageId`
+ * dobra como `correlationId` aqui pelo mesmo motivo já documentado em
+ * `toProcessWagerTransactionCommand()`: é o id de negócio que amarra esta
+ * entrega ao restante do fluxo, sem depender do `MessageId` de transporte do
+ * SQS.
+ */
+function logContext(envelope: WagerTransactionRequestedEnvelope): Record<string, string> {
+  return {
+    correlationId: envelope.messageId,
+    messageId: envelope.messageId,
+    walletId: envelope.data.walletId,
+    providerId: envelope.data.providerId,
+  };
+}
+
 function toProcessWagerTransactionCommand(envelope: WagerTransactionRequestedEnvelope): ProcessWagerTransactionCommand {
   const { data } = envelope;
   return {
@@ -201,9 +220,7 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
       await this.ack(queueUrl, receiptHandle);
     } catch (error) {
       if (this.isPermanentFailure(error)) {
-        this.logger.error(
-          `Permanent failure processing message "${envelope.messageId}" — routing to DLQ: ${this.describeError(error)}`,
-        );
+        this.logger.error(logContext(envelope), `Permanent failure processing message — routing to DLQ: ${this.describeError(error)}`);
         await this.moveToDlq(message.Body, queueUrl, receiptHandle);
       } else {
         // Transitório: NÃO fazemos ack. O VisibilityTimeout expira, o SQS
@@ -211,9 +228,7 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
         // init do LocalStack) manda pra DLQ sozinho se continuar falhando —
         // não reimplementamos contagem de tentativas nem backoff aqui, o
         // próprio SQS já resolve isso.
-        this.logger.warn(
-          `Transient failure processing message "${envelope.messageId}" — leaving for redelivery: ${this.describeError(error)}`,
-        );
+        this.logger.warn(logContext(envelope), `Transient failure processing message — leaving for redelivery: ${this.describeError(error)}`);
       }
     }
   }
@@ -230,7 +245,7 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
       // tornaria isso seguro, mas o inbox evita até a leitura/tentativa de
       // escrita à toa no caminho de negócio).
       this.metrics.incrementDuplicate('inbox');
-      this.logger.log(`Message "${envelope.messageId}" already processed — skipping and ack'ing redelivery`);
+      this.logger.log(logContext(envelope), "Message already processed — skipping and ack'ing redelivery");
       return;
     }
 
@@ -277,7 +292,8 @@ export class WagerTransactionsConsumer implements OnApplicationBootstrap, OnAppl
       // idempotencyKey dentro do use case); não é um erro de verdade, só a
       // corrida esperada — segue para o ack normalmente.
       this.logger.log(
-        `Inbox row for message "${envelope.messageId}" was already inserted by another instance — treating as success`,
+        logContext(envelope),
+        'Inbox row was already inserted by another instance — treating as success',
       );
     }
   }

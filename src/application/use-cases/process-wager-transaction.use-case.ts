@@ -1,4 +1,4 @@
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Logger } from '@nestjs/common';
 import { EntityManager, UniqueConstraintViolationException } from '@mikro-orm/postgresql';
 import { Money } from '../../domain/money/money';
 import { Wallet } from '../../domain/wallet/wallet';
@@ -117,6 +117,8 @@ function toHashablePayload(command: ProcessWagerTransactionCommand): HashableWag
  */
 @Injectable()
 export class ProcessWagerTransactionUseCase {
+  private readonly logger = new Logger(ProcessWagerTransactionUseCase.name);
+
   constructor(
     private readonly em: EntityManager,
     @Inject(WALLET_REPOSITORY) private readonly walletRepository: WalletRepositoryPort,
@@ -146,7 +148,50 @@ export class ProcessWagerTransactionUseCase {
     if (result.outcome === 'idempotentReplay') {
       this.metrics.incrementDuplicate('idempotency_key');
     }
+    this.logOutcome(command, result);
     return result;
+  }
+
+  /**
+   * Seção 12: `correlationId`/`transactionId`/`walletId`/`providerId`
+   * correlacionados num único ponto, para os desfechos que valem a pena
+   * rastrear — nunca `command.money` (valor financeiro) nem o payload
+   * inteiro. `processed`/`idempotentReplay` ficam de propósito silenciosos
+   * aqui: são o caminho feliz de alta frequência (toda BET/WIN/LOSS bem-
+   * sucedida passaria por aqui), já coberto por `wager_transactions_processed_total`
+   * e pelo `correlationId` do log de acesso HTTP automático (pino-http) —
+   * logar um evento de negócio POR TRANSAÇÃO processada geraria volume sem
+   * sinal extra. Os demais desfechos SÃO decisões/anomalias que valem uma
+   * linha própria.
+   */
+  private logOutcome(command: ProcessWagerTransactionCommand, result: ProcessWagerTransactionResult): void {
+    const context = {
+      correlationId: command.correlationId,
+      providerId: command.providerId,
+      walletId: command.walletId,
+      ...('transaction' in result ? { transactionId: result.transaction.id } : {}),
+    };
+
+    switch (result.outcome) {
+      case 'rejected':
+        this.logger.warn({ ...context, failureCode: result.failureCode }, 'Wager transaction rejected');
+        break;
+      case 'pendingReference':
+        this.logger.log(context, 'Wager transaction awaiting reference resolution');
+        break;
+      case 'idempotencyConflict':
+        this.logger.warn(context, 'Idempotency-Key reused with a different payload');
+        break;
+      case 'walletNotFound':
+        this.logger.warn(context, 'Wallet not found for wager transaction');
+        break;
+      case 'walletPlayerMismatch':
+        this.logger.warn(context, 'Wallet does not belong to the submitting player');
+        break;
+      case 'processed':
+      case 'idempotentReplay':
+        break;
+    }
   }
 
   private async doExecute(command: ProcessWagerTransactionCommand): Promise<ProcessWagerTransactionResult> {
