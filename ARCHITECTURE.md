@@ -2,8 +2,7 @@
 
 Este documento explica **como** o sistema foi construído e, principalmente,
 **por quê** — as decisões não-óbvias, as alternativas descartadas e os
-trade-offs assumidos conscientemente. Para o enunciado original, ver
-[`CHALLENGE-README.md`](./CHALLENGE-README.md); para setup e comandos, ver
+trade-offs assumidos conscientemente. Para setup e comandos, ver
 [`README.md`](./README.md).
 
 ## Visão geral

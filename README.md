@@ -1,10 +1,8 @@
 # Distributed Wagering Processor
 
 Processador distribuído de apostas (wagering) — teste técnico da Jungle
-Gaming. O enunciado completo, na íntegra, está em
-[`CHALLENGE-README.md`](./CHALLENGE-README.md); este arquivo é só setup e
-comandos. Decisões de design, trade-offs e limitações conhecidas estão em
-[`ARCHITECTURE.md`](./ARCHITECTURE.md).
+Gaming. Este arquivo é setup e comandos; decisões de design, trade-offs e
+limitações conhecidas estão em [`ARCHITECTURE.md`](./ARCHITECTURE.md).
 
 ## Stack
 
@@ -160,8 +158,9 @@ docker exec <container-do-postgres> psql -U postgres -d jungle_gaming -c "TRUNCA
 
 ## Referência rápida da API
 
-Contrato completo, incluindo mapeamento de status HTTP e a semântica de
-idempotência, está na seção 9 do [`CHALLENGE-README.md`](./CHALLENGE-README.md#9-api-http).
+Mapeamento de status HTTP e a semântica de idempotência (payloadHash, replay,
+conflito) estão documentados em
+[`ARCHITECTURE.md`](./ARCHITECTURE.md#decisões-de-design).
 
 ```http
 POST   /wallets                                                          # abre uma wallet
@@ -218,6 +217,6 @@ test/
 docker-compose.yml     Postgres + LocalStack + migrate (one-shot) + 3 réplicas
 Dockerfile             multi-stage, roda bun nativo (sem build separado)
 docker/localstack/init/ script que cria as filas FIFO no boot do LocalStack
-CHALLENGE-README.md    enunciado original do desafio, na íntegra
 ARCHITECTURE.md        decisões de design, trade-offs, limitações conhecidas
+REVISAO-QUALIDADE.md   achados e correções de uma revisão de qualidade pontual
 ```
